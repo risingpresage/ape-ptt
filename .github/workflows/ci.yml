@@ -7,7 +7,7 @@ on:
     branches: [dev, main]
 
 jobs:
-  check:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,3 +17,24 @@ jobs:
           cache: true
       - name: Run formatting, vet, race tests, and CGO build
         run: ./scripts/check.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet, test, and build Windows binary
+        shell: pwsh
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go mod download
+          $sherpaDir = (go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-windows)
+          $dllDir = Join-Path $sherpaDir "lib\x86_64-pc-windows-gnu"
+          $env:PATH = "$dllDir;$env:PATH"
+          go vet ./...
+          go test -v ./...
+          go build -o ape-ptt.exe .

@@ -4,7 +4,7 @@
 
 # ape-ptt
 
-A zero-idle-CPU, live-typing push-to-talk daemon for Linux/Wayland written in Go. It runs NVIDIA's 0.6B streaming Nemotron ASR model (`sherpa-onnx` INT8) locally on CPU, passively saves `.wav` + NeMo `manifest.jsonl` clips for fine-tuning, and includes an opt-in seam for any OpenAI-compatible LLM endpoint.
+A zero-idle-CPU, live-typing push-to-talk daemon for Linux and Windows written in Go. It runs NVIDIA's 0.6B streaming Nemotron ASR model (`sherpa-onnx` INT8) locally on CPU, passively saves `.wav` + NeMo `manifest.jsonl` clips for fine-tuning, and includes an opt-in seam for any OpenAI-compatible LLM endpoint.
 
 `./scripts/check.sh` runs `gofmt`, `go vet`, `go test -race ./...`, and a full CGO build.
 
@@ -21,11 +21,17 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
 
 ## Architecture
 
-1. **USB-hotplug `evdev` watcher:** Scans `/dev/input/event*` for physical keyboards exposing your push-to-talk key (`KEY_F13` / code `183` by default) and automatically reattaches after unplug/replug. Blocks on kernel reads with `0.0%` idle CPU.
-2. **On-demand PipeWire capture:** Spawns `parec` against `--audio-source` (e.g. `easyeffects_source` or `default`) only while the key is held.
+1. **Native OS input watcher:**
+   - **Linux:** USB-hotplug `evdev` watcher scanning `/dev/input/event*` for `KEY_F13` (`183`) and auto-reattaching after unplug/replug.
+   - **Windows:** Win32 `GetAsyncKeyState` listener (`VK_F13` / `124` by default).
+2. **On-demand audio capture:**
+   - **Linux:** Spawns `parec` against `--audio-source` (e.g. `easyeffects_source` or `default`) only while the key is held.
+   - **Windows:** Native `winmm.dll` `waveIn*` 16 kHz mono capture (zero external tools required).
 3. **Local streaming ASR:** Feeds 16 kHz mono PCM into `sherpa-onnx`'s cache-aware FastConformer-RNNT transducer.
 4. **Hot-reloaded glossary:** Applies case-insensitive word-boundary replacements from `glossary.json` (checked via `stat` mtime on key press — edit without restarting).
-5. **Keystroke injection:** Uses `ydotool` (`ydotoold`) for Wayland, XWayland, and Electron compatibility.
+5. **Keystroke injection:**
+   - **Linux:** `ydotool` (`ydotoold`) for Wayland, XWayland, and Electron compatibility.
+   - **Windows:** Win32 `SendInput` Unicode injection (`KEYEVENTF_UNICODE`).
 6. **Optional LLM seam (`PostProcessor`):**
    - `--llm-url` unset (default): types live as you speak with zero external calls.
    - `--llm-url` set: decodes silently while held, sends the final transcript once on release to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API), and types the result in one shot. Falls back to raw text on any error or timeout.
@@ -72,6 +78,22 @@ RestartSec=2
 
 [Install]
 WantedBy=default.target
+```
+
+### Windows
+
+No external audio or typing binaries are required on Windows (uses native `winmm.dll` and `user32.dll`).
+
+```powershell
+# 1. Download and extract the 560ms INT8 model to %LOCALAPPDATA%\ape-ptt\models\
+# 2. Build (requires Go 1.22+ and MinGW gcc for CGO):
+$dllDir = Join-Path (go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-windows) "lib\x86_64-pc-windows-gnu"
+Copy-Item "$dllDir\*.dll" .
+$env:CGO_ENABLED = "1"
+go build -o ape-ptt.exe .
+
+# 3. Run (defaults to VK_F13 = 124, default Windows mic)
+.\ape-ptt.exe
 ```
 
 ### Optional OpenAI-compatible LLM seam

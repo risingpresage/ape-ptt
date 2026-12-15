@@ -9,28 +9,22 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
-	"golang.org/x/sys/unix"
 )
 
 const (
 	sampleRate       = 16000
 	defaultChunkMs   = 560
 	defaultModelName = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-	evKey            = 0x01
-	defaultKeyF13    = 183
 )
 
 type glossaryRule struct {
@@ -66,22 +60,14 @@ func defaultModelDir() string {
 	if _, err := os.Stat(local); err == nil {
 		return local
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return local
-	}
-	return filepath.Join(home, ".local", "share", "ape-ptt", "models", defaultModelName)
+	return filepath.Join(defaultModelBaseDir(), defaultModelName)
 }
 
 func defaultGlossaryPath() string {
 	if _, err := os.Stat("glossary.json"); err == nil {
 		return "glossary.json"
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "glossary.json"
-	}
-	return filepath.Join(home, ".config", "ape-ptt", "glossary.json")
+	return filepath.Join(defaultGlossaryDir(), "glossary.json")
 }
 
 func defaultDatasetDir() string {
@@ -185,27 +171,6 @@ func pcmToFloat32(pcm []byte) []float32 {
 		out[i] = float32(s) / 32768.0
 	}
 	return out
-}
-
-func typeText(text string) {
-	if text == "" {
-		return
-	}
-	cmd := exec.Command("ydotool", "type", "-d", "2", "-H", "2", "-e", "0", "-f", "-")
-	cmd.Stdin = strings.NewReader(text)
-	_ = cmd.Run()
-}
-
-func sendBackspaces(count int) {
-	if count <= 0 {
-		return
-	}
-	args := make([]string, 0, 3+count*2)
-	args = append(args, "key", "-d", "2")
-	for i := 0; i < count; i++ {
-		args = append(args, "14:1", "14:0")
-	}
-	_ = exec.Command("ydotool", args...).Run()
 }
 
 func computeDiff(prev, curr string) (int, string) {
@@ -321,20 +286,19 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 }
 
 type utteranceSession struct {
-	rec         *sherpa.OnlineRecognizer
-	stream      *sherpa.OnlineStream
-	rules       []glossaryRule
-	proc        PostProcessor
-	audioSource string
-	datasetDir  string
-	chunkBytes  int
-	cmd         *exec.Cmd
-	stdout      io.ReadCloser
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	pcmBuf      bytes.Buffer
-	latestText  string
-	typedText   string
+	rec        *sherpa.OnlineRecognizer
+	stream     *sherpa.OnlineStream
+	rules      []glossaryRule
+	proc       PostProcessor
+	datasetDir string
+	chunkBytes int
+	audioPipe  io.ReadCloser
+	stopAudio  func()
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	pcmBuf     bytes.Buffer
+	latestText string
+	typedText  string
 }
 
 func startUtterance(
@@ -345,35 +309,21 @@ func startUtterance(
 	datasetDir string,
 	chunkBytes int,
 ) (*utteranceSession, error) {
-	args := []string{
-		"--format=s16le",
-		fmt.Sprintf("--rate=%d", sampleRate),
-		"--channels=1",
-		"--latency-msec=20",
-	}
-	if audioSource != "" && audioSource != "default" {
-		args = append([]string{"-d", audioSource}, args...)
-	}
-	cmd := exec.Command("parec", args...)
-	stdout, err := cmd.StdoutPipe()
+	audioPipe, stopAudio, err := startAudioCapture(audioSource)
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
 	s := &utteranceSession{
-		rec:         rec,
-		stream:      sherpa.NewOnlineStream(rec),
-		rules:       rules,
-		proc:        proc,
-		audioSource: audioSource,
-		datasetDir:  datasetDir,
-		chunkBytes:  chunkBytes,
-		cmd:         cmd,
-		stdout:      stdout,
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
+		rec:        rec,
+		stream:     sherpa.NewOnlineStream(rec),
+		rules:      rules,
+		proc:       proc,
+		datasetDir: datasetDir,
+		chunkBytes: chunkBytes,
+		audioPipe:  audioPipe,
+		stopAudio:  stopAudio,
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
 	}
 	go s.run()
 	return s, nil
@@ -404,7 +354,7 @@ func (s *utteranceSession) run() {
 			return
 		default:
 		}
-		n, err := io.ReadFull(s.stdout, buf)
+		n, err := io.ReadFull(s.audioPipe, buf)
 		if n > 0 {
 			usable := n - (n % 2)
 			if usable > 0 {
@@ -421,18 +371,13 @@ func (s *utteranceSession) run() {
 
 func (s *utteranceSession) finish() {
 	close(s.stopCh)
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Signal(syscall.SIGTERM)
+	if s.stopAudio != nil {
+		s.stopAudio()
 	}
-	select {
-	case <-s.doneCh:
-	case <-time.After(2 * time.Second):
-		if s.cmd.Process != nil {
-			_ = s.cmd.Process.Kill()
-		}
-		<-s.doneCh
+	if s.audioPipe != nil {
+		_ = s.audioPipe.Close()
 	}
-	_ = s.cmd.Wait()
+	<-s.doneCh
 
 	s.stream.AcceptWaveform(sampleRate, make([]float32, sampleRate/2))
 	s.stream.InputFinished()
@@ -454,140 +399,6 @@ func (s *utteranceSession) finish() {
 
 	pcmCopy := append([]byte(nil), s.pcmBuf.Bytes()...)
 	writeWavAndManifestAsync(s.datasetDir, pcmCopy, finalText)
-}
-
-func ioctlGetName(fd int) string {
-	var buf [256]byte
-	const req = (2 << 30) | (256 << 16) | ('E' << 8) | 0x06 // EVIOCGNAME(256)
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(req), uintptr(unsafe.Pointer(&buf[0])))
-	if errno != 0 {
-		return ""
-	}
-	if idx := bytes.IndexByte(buf[:], 0); idx >= 0 {
-		return string(buf[:idx])
-	}
-	return string(buf[:])
-}
-
-func ioctlSupportsKey(fd int, keyCode int) bool {
-	if keyCode < 0 || keyCode >= 96*8 {
-		return false
-	}
-	var bits [96]byte
-	const req = (2 << 30) | (96 << 16) | ('E' << 8) | (0x20 + evKey) // EVIOCGBIT(EV_KEY, 96)
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(req), uintptr(unsafe.Pointer(&bits[0])))
-	if errno != 0 {
-		return false
-	}
-	return (bits[keyCode/8] & (1 << (keyCode % 8))) != 0
-}
-
-func startInputWatcher(ctx context.Context, keyCode int, out chan<- keyEvent) func() {
-	var mu sync.Mutex
-	activeDevs := make(map[string]*os.File)
-
-	scan := func() {
-		paths, _ := filepath.Glob("/dev/input/event*")
-		sort.Strings(paths)
-
-		for _, p := range paths {
-			mu.Lock()
-			_, already := activeDevs[p]
-			mu.Unlock()
-			if already {
-				continue
-			}
-
-			f, err := os.Open(p)
-			if err != nil {
-				continue
-			}
-			fd := int(f.Fd())
-			name := ioctlGetName(fd)
-			lower := strings.ToLower(name)
-			if strings.Contains(lower, "ydotoold") || strings.Contains(lower, "ape-ptt") || !ioctlSupportsKey(fd, keyCode) {
-				_ = f.Close()
-				continue
-			}
-
-			mu.Lock()
-			if ctx.Err() != nil {
-				mu.Unlock()
-				_ = f.Close()
-				return
-			}
-			activeDevs[p] = f
-			mu.Unlock()
-			logMsg("Attached key=%d device: %s (%s)", keyCode, p, name)
-
-			go func(path, devName string, devFile *os.File) {
-				defer func() {
-					mu.Lock()
-					if cur, ok := activeDevs[path]; ok && cur == devFile {
-						delete(activeDevs, path)
-					}
-					mu.Unlock()
-					_ = devFile.Close()
-					if ctx.Err() == nil {
-						logMsg("Detached key=%d device: %s (%s)", keyCode, path, devName)
-					}
-				}()
-
-				var evBuf [24]byte
-				for {
-					if ctx.Err() != nil {
-						return
-					}
-					_, err := io.ReadFull(devFile, evBuf[:])
-					if err != nil {
-						return
-					}
-					evType := binary.LittleEndian.Uint16(evBuf[16:18])
-					evCode := binary.LittleEndian.Uint16(evBuf[18:20])
-					evVal := int32(binary.LittleEndian.Uint32(evBuf[20:24]))
-					if evType != evKey || int(evCode) != keyCode {
-						continue
-					}
-					if evVal == 1 {
-						select {
-						case out <- keyEvent{pressed: true}:
-						case <-ctx.Done():
-							return
-						}
-					} else if evVal == 0 {
-						select {
-						case out <- keyEvent{pressed: false}:
-						case <-ctx.Done():
-							return
-						}
-					}
-				}
-			}(p, name, f)
-		}
-	}
-
-	scan()
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				scan()
-			}
-		}
-	}()
-
-	return func() {
-		mu.Lock()
-		defer mu.Unlock()
-		for p, f := range activeDevs {
-			_ = f.Close()
-			delete(activeDevs, p)
-		}
-	}
 }
 
 func runTestWav(rec *sherpa.OnlineRecognizer, rules []glossaryRule, proc PostProcessor, wavPath string) int {
@@ -638,14 +449,21 @@ func runTestWav(rec *sherpa.OnlineRecognizer, rules []glossaryRule, proc PostPro
 	return 0
 }
 
+func rulesOrRefresh(g *glossaryCache) []glossaryRule {
+	if g == nil {
+		return nil
+	}
+	return g.get()
+}
+
 func main() {
 	testWav := flag.String("test", "", "Transcribe a WAV file and exit")
 	testLLM := flag.String("test-llm", "", "Send text to the configured LLM endpoint and exit")
 	modelDirFlag := flag.String("model-dir", defaultModelDir(), "Path to sherpa-onnx model directory")
-	audioSourceFlag := flag.String("audio-source", envOr("APE_PTT_AUDIO_SOURCE", "default"), "PulseAudio/PipeWire source name (or 'default')")
+	audioSourceFlag := flag.String("audio-source", envOr("APE_PTT_AUDIO_SOURCE", "default"), "Audio input source name (Linux PipeWire/PulseAudio; 'default' on Windows)")
 	glossaryFlag := flag.String("glossary", envOr("APE_PTT_GLOSSARY", defaultGlossaryPath()), "Path to glossary JSON (empty to disable)")
 	datasetFlag := flag.String("dataset-dir", envOr("APE_PTT_DATASET_DIR", defaultDatasetDir()), "Directory for WAV + manifest.jsonl capture (empty to disable)")
-	keyCodeFlag := flag.Int("key-code", defaultKeyF13, "Linux evdev key code for push-to-talk (183 = KEY_F13)")
+	keyCodeFlag := flag.Int("key-code", defaultPTTKeyCode(), "Push-to-talk key code (183 = Linux KEY_F13, 124 = Windows VK_F13)")
 	threadsFlag := flag.Int("threads", 4, "ONNX Runtime CPU threads")
 	chunkMs := flag.Int("chunk-ms", defaultChunkMs, "Audio read chunk size in ms")
 
@@ -695,7 +513,7 @@ func main() {
 		os.Exit(runTestWav(rec, rules, proc, *testWav))
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	events := make(chan keyEvent, 16)
@@ -725,11 +543,4 @@ func main() {
 			}
 		}
 	}
-}
-
-func rulesOrRefresh(g *glossaryCache) []glossaryRule {
-	if g == nil {
-		return nil
-	}
-	return g.get()
 }
