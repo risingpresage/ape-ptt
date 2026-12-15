@@ -25,7 +25,7 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
 2. **On-demand PipeWire capture:** Spawns `parec` against `--audio-source` (e.g. `easyeffects_source` or `default`) only while the key is held.
 3. **Local streaming ASR:** Feeds 16 kHz mono PCM into `sherpa-onnx`'s cache-aware FastConformer-RNNT transducer.
 4. **Hot-reloaded glossary:** Applies case-insensitive word-boundary replacements from `glossary.json` (checked via `stat` mtime on key press — edit without restarting).
-5. **Keystroke injection:** Uses `ydotool` (`ydotoold`) for Wayland and XWayland/Electron compatibility (including Discord).
+5. **Keystroke injection:** Uses `ydotool` (`ydotoold`) for Wayland, XWayland, and Electron compatibility.
 6. **Optional LLM seam (`PostProcessor`):**
    - `--llm-url` unset (default): types live as you speak with zero external calls.
    - `--llm-url` set: decodes silently while held, sends the final transcript once on release to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API), and types the result in one shot. Falls back to raw text on any error or timeout.
