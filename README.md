@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="assets/banner.jpg" alt="ape-ptt" width="720">
+</div>
+
 # ape-ptt
 
 A zero-idle-CPU, live-typing push-to-talk daemon for Linux/Wayland written in Go. It runs NVIDIA's 0.6B streaming Nemotron ASR model (`sherpa-onnx` INT8) locally on CPU, passively saves `.wav` + NeMo `manifest.jsonl` clips for fine-tuning, and includes an opt-in seam for any OpenAI-compatible LLM endpoint.
