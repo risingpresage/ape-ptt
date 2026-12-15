@@ -208,9 +208,9 @@ func sendBackspaces(count int) {
 	_ = exec.Command("ydotool", args...).Run()
 }
 
-func typeDiff(prev, curr string) string {
+func computeDiff(prev, curr string) (int, string) {
 	if prev == curr {
-		return prev
+		return 0, ""
 	}
 	prevRunes := []rune(prev)
 	currRunes := []rune(curr)
@@ -222,13 +222,86 @@ func typeDiff(prev, curr string) string {
 	for lcp < limit && prevRunes[lcp] == currRunes[lcp] {
 		lcp++
 	}
-	if backspaces := len(prevRunes) - lcp; backspaces > 0 {
+	return len(prevRunes) - lcp, string(currRunes[lcp:])
+}
+
+func typeDiff(prev, curr string) string {
+	backspaces, delta := computeDiff(prev, curr)
+	if backspaces > 0 {
 		sendBackspaces(backspaces)
 	}
-	if lcp < len(currRunes) {
-		typeText(string(currRunes[lcp:]))
+	if delta != "" {
+		typeText(delta)
 	}
 	return curr
+}
+
+func writeWavAndManifest(datasetDir string, pcm []byte, text string) error {
+	if datasetDir == "" {
+		return nil
+	}
+	clean := strings.TrimSpace(text)
+	duration := float64(len(pcm)) / float64(sampleRate*2)
+	if duration < 0.3 || clean == "" {
+		return nil
+	}
+	clipsDir := filepath.Join(datasetDir, "clips")
+	manifestPth := filepath.Join(datasetDir, "manifest.jsonl")
+	if err := os.MkdirAll(clipsDir, 0o755); err != nil {
+		return err
+	}
+	stamp := time.Now().Format("20060102_150405.000")
+	stamp = strings.Replace(stamp, ".", "_", 1)
+	wavPath := filepath.Join(clipsDir, stamp+".wav")
+
+	var hdr [44]byte
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(36+len(pcm)))
+	copy(hdr[8:12], "WAVE")
+	copy(hdr[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(hdr[16:20], 16)
+	binary.LittleEndian.PutUint16(hdr[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(hdr[22:24], 1) // mono
+	binary.LittleEndian.PutUint32(hdr[24:28], sampleRate)
+	binary.LittleEndian.PutUint32(hdr[28:32], sampleRate*2)
+	binary.LittleEndian.PutUint16(hdr[32:34], 2)  // block align
+	binary.LittleEndian.PutUint16(hdr[34:36], 16) // bits per sample
+	copy(hdr[36:40], "data")
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(pcm)))
+
+	f, err := os.Create(wavPath)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(hdr[:]); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(pcm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	line, err := json.Marshal(manifestEntry{
+		AudioFilepath: wavPath,
+		Duration:      float64(int(duration*1000+0.5)) / 1000.0,
+		Text:          clean,
+	})
+	if err != nil {
+		return err
+	}
+	manifestMu.Lock()
+	defer manifestMu.Unlock()
+	mf, err := os.OpenFile(manifestPth, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer mf.Close()
+	_, err = mf.Write(append(line, '\n'))
+	return err
 }
 
 func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
@@ -240,56 +313,10 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 	if duration < 0.3 || clean == "" {
 		return
 	}
-	clipsDir := filepath.Join(datasetDir, "clips")
-	manifestPth := filepath.Join(datasetDir, "manifest.jsonl")
-
 	go func() {
-		if err := os.MkdirAll(clipsDir, 0o755); err != nil {
-			return
+		if err := writeWavAndManifest(datasetDir, pcm, text); err != nil {
+			logMsg("warning: dataset write failed: %v", err)
 		}
-		stamp := time.Now().Format("20060102_150405.000")
-		stamp = strings.Replace(stamp, ".", "_", 1)
-		wavPath := filepath.Join(clipsDir, stamp+".wav")
-
-		var hdr [44]byte
-		copy(hdr[0:4], "RIFF")
-		binary.LittleEndian.PutUint32(hdr[4:8], uint32(36+len(pcm)))
-		copy(hdr[8:12], "WAVE")
-		copy(hdr[12:16], "fmt ")
-		binary.LittleEndian.PutUint32(hdr[16:20], 16)
-		binary.LittleEndian.PutUint16(hdr[20:22], 1) // PCM
-		binary.LittleEndian.PutUint16(hdr[22:24], 1) // mono
-		binary.LittleEndian.PutUint32(hdr[24:28], sampleRate)
-		binary.LittleEndian.PutUint32(hdr[28:32], sampleRate*2)
-		binary.LittleEndian.PutUint16(hdr[32:34], 2)  // block align
-		binary.LittleEndian.PutUint16(hdr[34:36], 16) // bits per sample
-		copy(hdr[36:40], "data")
-		binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(pcm)))
-
-		f, err := os.Create(wavPath)
-		if err != nil {
-			return
-		}
-		_, _ = f.Write(hdr[:])
-		_, _ = f.Write(pcm)
-		_ = f.Close()
-
-		line, err := json.Marshal(manifestEntry{
-			AudioFilepath: wavPath,
-			Duration:      float64(int(duration*1000+0.5)) / 1000.0,
-			Text:          clean,
-		})
-		if err != nil {
-			return
-		}
-		manifestMu.Lock()
-		defer manifestMu.Unlock()
-		mf, err := os.OpenFile(manifestPth, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return
-		}
-		_, _ = mf.Write(append(line, '\n'))
-		_ = mf.Close()
 	}()
 }
 
