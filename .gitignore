@@ -1,0 +1,8 @@
+ape-ptt
+lib/
+models/
+.venv/
+glossary.json
+*.wav
+*.jsonl
+.env
