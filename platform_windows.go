@@ -84,7 +84,8 @@ type waveHdr struct {
 // Compile-time ABI size assertions for amd64 Windows.
 var (
 	_ [40]byte = [unsafe.Sizeof(winInput{})]byte{}
-	_ [18]byte = [unsafe.Sizeof(waveFormatEx{})]byte{}
+	_ [16]byte = [unsafe.Offsetof(waveFormatEx{}.CbSize)]byte{}
+	_ [20]byte = [unsafe.Sizeof(waveFormatEx{})]byte{}
 	_ [48]byte = [unsafe.Sizeof(waveHdr{})]byte{}
 )
 
