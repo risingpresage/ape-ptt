@@ -37,10 +37,10 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
    - `--llm-url` set: decodes silently while held, sends the final transcript once on release to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API), and types the result in one shot. Falls back to raw text on any error or timeout.
 7. **Passive NeMo dataset capture:** On key release, writes 16 kHz mono `.wav` clips and appends NeMo-format `manifest.jsonl` rows in a background goroutine.
 
-## Trade-offs and Limits
+## Local-first, with an optional LLM seam
 
-- A 0.6B acoustic model cannot disambiguate contextual homophones (for example, `sass` vs `SaaS`) from audio alone. Fix recurring terms deterministically in `glossary.json`, enable `--llm-url` for context-aware rewriting, or fine-tune on your collected `manifest.jsonl`.
-- Live streaming punctuation models that mutate earlier casing mid-utterance cause distracting backspacing/retyping; `ape-ptt` keeps live typing strictly append-only by default.
+- By default (`--llm-url` unset), `ape-ptt` runs 100% locally with append-only live typing and hot-reloaded `glossary.json` rules for domain jargon and names.
+- When you want contextual rewriting (for example, `sass` vs `SaaS`) or formatted paragraphs, set `--llm-url` to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API) with automatic raw-text fallback.
 
 ## Quick start
 

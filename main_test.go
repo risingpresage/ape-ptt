@@ -128,3 +128,17 @@ func TestGlossaryCacheHotReload(t *testing.T) {
 		t.Fatalf("reloaded applyGlossary = %q", got)
 	}
 }
+
+func TestLoadGlossaryDeterministicOrder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "glossary.json")
+	if err := os.WriteFile(path, []byte(`{"code": "CODE", "open code": "opencode"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		rules := loadGlossary(path)
+		if got := applyGlossary("I use open code and code", rules); got != "I use opencode and CODE" {
+			t.Fatalf("iter %d: got %q", i, got)
+		}
+	}
+}

@@ -49,7 +49,9 @@ func typeText(text string) {
 	}
 	cmd := exec.Command("ydotool", "type", "-d", "2", "-H", "2", "-e", "0", "-f", "-")
 	cmd.Stdin = strings.NewReader(text)
-	_ = cmd.Run()
+	if err := cmd.Run(); err != nil {
+		logMsg("warning: ydotool type failed: %v", err)
+	}
 }
 
 func sendBackspaces(count int) {
@@ -61,7 +63,9 @@ func sendBackspaces(count int) {
 	for i := 0; i < count; i++ {
 		args = append(args, "14:1", "14:0")
 	}
-	_ = exec.Command("ydotool", args...).Run()
+	if err := exec.Command("ydotool", args...).Run(); err != nil {
+		logMsg("warning: ydotool key failed: %v", err)
+	}
 }
 
 func startAudioCapture(audioSource string) (io.ReadCloser, func(), error) {

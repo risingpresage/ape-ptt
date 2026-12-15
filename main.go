@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 const (
 	sampleRate       = 16000
 	defaultChunkMs   = 560
+	maxDatasetBytes  = sampleRate * 2 * 300 // 5 minutes max per clip (9.6 MB)
 	defaultModelName = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 )
 
@@ -122,13 +124,22 @@ func loadGlossary(path string) []glossaryRule {
 		logMsg("warning: failed to parse %s: %v", path, err)
 		return nil
 	}
-	rules := make([]glossaryRule, 0, len(raw))
-	for k, v := range raw {
-		k = strings.TrimSpace(k)
-		if k == "" {
-			continue
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
 		}
-		rules = append(rules, compileGlossaryRule(k, v))
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		li, lj := len(strings.TrimSpace(keys[i])), len(strings.TrimSpace(keys[j]))
+		if li != lj {
+			return li > lj
+		}
+		return keys[i] < keys[j]
+	})
+	rules := make([]glossaryRule, 0, len(keys))
+	for _, k := range keys {
+		rules = append(rules, compileGlossaryRule(k, raw[k]))
 	}
 	return rules
 }
@@ -163,14 +174,22 @@ func (g *glossaryCache) get() []glossaryRule {
 	return g.rules
 }
 
-func pcmToFloat32(pcm []byte) []float32 {
+func pcmToFloat32Into(pcm []byte, dst []float32) []float32 {
 	n := len(pcm) / 2
-	out := make([]float32, n)
+	if cap(dst) < n {
+		dst = make([]float32, n)
+	} else {
+		dst = dst[:n]
+	}
 	for i := 0; i < n; i++ {
 		s := int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2]))
-		out[i] = float32(s) / 32768.0
+		dst[i] = float32(s) / 32768.0
 	}
-	return out
+	return dst
+}
+
+func pcmToFloat32(pcm []byte) []float32 {
+	return pcmToFloat32Into(pcm, nil)
 }
 
 func computeDiff(prev, curr string) (int, string) {
@@ -299,6 +318,8 @@ type utteranceSession struct {
 	pcmBuf     bytes.Buffer
 	latestText string
 	typedText  string
+	typeCh     chan string
+	typeDone   chan struct{}
 }
 
 func startUtterance(
@@ -325,8 +346,38 @@ func startUtterance(
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
 	}
+	if !proc.Enabled() {
+		s.typeCh = make(chan string, 1)
+		s.typeDone = make(chan struct{})
+		go s.typeLoop()
+	}
 	go s.run()
 	return s, nil
+}
+
+func (s *utteranceSession) typeLoop() {
+	defer close(s.typeDone)
+	for curr := range s.typeCh {
+		s.typedText = typeDiff(s.typedText, curr)
+	}
+}
+
+func (s *utteranceSession) enqueueLiveType(curr string) {
+	if s.typeCh == nil {
+		return
+	}
+	// Coalesce pending snapshot so audio capture/ASR never stalls on typing.
+	for {
+		select {
+		case s.typeCh <- curr:
+			return
+		default:
+			select {
+			case <-s.typeCh:
+			default:
+			}
+		}
+	}
 }
 
 func (s *utteranceSession) decode(liveType bool) {
@@ -340,7 +391,7 @@ func (s *utteranceSession) decode(liveType bool) {
 	}
 	s.latestText = curr
 	if liveType {
-		s.typedText = typeDiff(s.typedText, curr)
+		s.enqueueLiveType(curr)
 	}
 }
 
@@ -348,6 +399,7 @@ func (s *utteranceSession) run() {
 	defer close(s.doneCh)
 	liveType := !s.proc.Enabled()
 	buf := make([]byte, s.chunkBytes)
+	samples := make([]float32, s.chunkBytes/2)
 	for {
 		select {
 		case <-s.stopCh:
@@ -358,8 +410,16 @@ func (s *utteranceSession) run() {
 		if n > 0 {
 			usable := n - (n % 2)
 			if usable > 0 {
-				s.pcmBuf.Write(buf[:usable])
-				s.stream.AcceptWaveform(sampleRate, pcmToFloat32(buf[:usable]))
+				if s.pcmBuf.Len() < maxDatasetBytes {
+					rem := maxDatasetBytes - s.pcmBuf.Len()
+					if usable <= rem {
+						s.pcmBuf.Write(buf[:usable])
+					} else {
+						s.pcmBuf.Write(buf[:rem])
+					}
+				}
+				samples = pcmToFloat32Into(buf[:usable], samples)
+				s.stream.AcceptWaveform(sampleRate, samples)
 				s.decode(liveType)
 			}
 		}
@@ -371,11 +431,12 @@ func (s *utteranceSession) run() {
 
 func (s *utteranceSession) finish() {
 	close(s.stopCh)
-	if s.stopAudio != nil {
-		s.stopAudio()
-	}
+	// Close audioPipe before stopAudio so any blocked pipe writer unblocks immediately.
 	if s.audioPipe != nil {
 		_ = s.audioPipe.Close()
+	}
+	if s.stopAudio != nil {
+		s.stopAudio()
 	}
 	<-s.doneCh
 
@@ -383,6 +444,11 @@ func (s *utteranceSession) finish() {
 	s.stream.InputFinished()
 	s.decode(!s.proc.Enabled())
 	sherpa.DeleteOnlineStream(s.stream)
+
+	if s.typeCh != nil {
+		close(s.typeCh)
+		<-s.typeDone
+	}
 
 	finalText := s.latestText
 	if s.proc.Enabled() && strings.TrimSpace(finalText) != "" {
