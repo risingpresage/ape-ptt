@@ -87,6 +87,7 @@ func computeCER(ref, hyp string) (edits, chars int) {
 func transcribeWav(
 	rec *sherpa.OnlineRecognizer,
 	punc *sherpa.OnlinePunctuation,
+	vad *sherpa.VoiceActivityDetector,
 	rules []glossaryRule,
 	proc PostProcessor,
 	wavPath string,
@@ -123,7 +124,25 @@ func transcribeWav(
 	defer sherpa.DeleteOnlineStream(stream)
 
 	t0 := time.Now()
-	stream.AcceptWaveform(sr, samples)
+	if vad == nil {
+		stream.AcceptWaveform(sr, samples)
+	} else {
+		gate := newVadGate(vad)
+		chunk := sr * defaultChunkMs / 1000
+		for off := 0; off < len(samples); off += chunk {
+			end := off + chunk
+			if end > len(samples) {
+				end = len(samples)
+			}
+			if gate.feed(samples[off:end], func(c []float32) {
+				stream.AcceptWaveform(sr, c)
+			}) {
+				for rec.IsReady(stream) {
+					rec.Decode(stream)
+				}
+			}
+		}
+	}
 	stream.AcceptWaveform(sr, make([]float32, sr*6/5))
 	stream.InputFinished()
 	for rec.IsReady(stream) {
@@ -155,6 +174,7 @@ type benchMismatch struct {
 func runBench(
 	rec *sherpa.OnlineRecognizer,
 	punc *sherpa.OnlinePunctuation,
+	vad *sherpa.VoiceActivityDetector,
 	rules []glossaryRule,
 	proc PostProcessor,
 	manifestPath string,
@@ -189,7 +209,7 @@ func runBench(
 			logMsg("warning: skipping bad manifest line: %v", err)
 			continue
 		}
-		hyp, audioSec, elapsedSec, err := transcribeWav(rec, punc, rules, proc, entry.AudioFilepath)
+		hyp, audioSec, elapsedSec, err := transcribeWav(rec, punc, vad, rules, proc, entry.AudioFilepath)
 		if err != nil {
 			logMsg("warning: skipping %s: %v", entry.AudioFilepath, err)
 			continue

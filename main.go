@@ -78,6 +78,91 @@ func defaultPunctDir() string {
 	return ""
 }
 
+func defaultVadPath() string {
+	for _, candidate := range []string{
+		filepath.Join("models", "silero_vad.onnx"),
+		filepath.Join(defaultModelBaseDir(), "silero_vad.onnx"),
+	} {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func buildVAD(vadPath string) *sherpa.VoiceActivityDetector {
+	if strings.TrimSpace(vadPath) == "" {
+		return nil
+	}
+	if _, err := os.Stat(vadPath); err != nil {
+		return nil
+	}
+	cfg := sherpa.VadModelConfig{
+		SileroVad: sherpa.SileroVadModelConfig{
+			Model:              vadPath,
+			Threshold:          0.35,
+			MinSilenceDuration: 0.3,
+			MinSpeechDuration:  0.1,
+			WindowSize:         512,
+			MaxSpeechDuration:  30,
+		},
+		SampleRate: sampleRate,
+		NumThreads: 1,
+		Provider:   "cpu",
+	}
+	vad := sherpa.NewVoiceActivityDetector(&cfg, 10)
+	if vad == nil {
+		logMsg("warning: failed to initialize Silero VAD at %s", vadPath)
+	}
+	return vad
+}
+
+type vadGate struct {
+	vad          *sherpa.VoiceActivityDetector
+	preRoll      []float32
+	silentChunks int
+}
+
+func newVadGate(vad *sherpa.VoiceActivityDetector) *vadGate {
+	if vad != nil {
+		vad.Reset()
+	}
+	return &vadGate{vad: vad}
+}
+
+func (g *vadGate) feed(samples []float32, accept func([]float32)) bool {
+	if g.vad == nil {
+		accept(samples)
+		return true
+	}
+	g.vad.AcceptWaveform(samples)
+	for !g.vad.IsEmpty() {
+		g.vad.Pop()
+	}
+	if g.vad.IsSpeech() {
+		if g.silentChunks >= 2 && len(g.preRoll) > 0 {
+			accept(g.preRoll)
+		}
+		g.silentChunks = 0
+		g.preRoll = g.preRoll[:0]
+		accept(samples)
+		return true
+	}
+	g.silentChunks++
+	if g.silentChunks == 1 {
+		// 560ms hangover so trailing consonants finish cleanly.
+		accept(samples)
+		return true
+	}
+	const maxPreRoll = sampleRate * 160 / 1000
+	if len(samples) >= maxPreRoll {
+		g.preRoll = append(g.preRoll[:0], samples[len(samples)-maxPreRoll:]...)
+	} else {
+		g.preRoll = append(g.preRoll[:0], samples...)
+	}
+	return false
+}
+
 func defaultGlossaryPath() string {
 	if _, err := os.Stat("glossary.json"); err == nil {
 		return "glossary.json"
@@ -403,6 +488,7 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 type utteranceSession struct {
 	rec        *sherpa.OnlineRecognizer
 	punc       *sherpa.OnlinePunctuation
+	vad        *vadGate
 	stream     *sherpa.OnlineStream
 	rules      []glossaryRule
 	proc       PostProcessor
@@ -422,6 +508,7 @@ type utteranceSession struct {
 func startUtterance(
 	rec *sherpa.OnlineRecognizer,
 	punc *sherpa.OnlinePunctuation,
+	vad *sherpa.VoiceActivityDetector,
 	rules []glossaryRule,
 	proc PostProcessor,
 	audioSource string,
@@ -435,6 +522,7 @@ func startUtterance(
 	s := &utteranceSession{
 		rec:        rec,
 		punc:       punc,
+		vad:        newVadGate(vad),
 		stream:     sherpa.NewOnlineStream(rec),
 		rules:      rules,
 		proc:       proc,
@@ -518,8 +606,11 @@ func (s *utteranceSession) run() {
 					}
 				}
 				samples = pcmToFloat32Into(buf[:usable], samples)
-				s.stream.AcceptWaveform(sampleRate, samples)
-				s.decode(liveType)
+				if s.vad.feed(samples, func(chunk []float32) {
+					s.stream.AcceptWaveform(sampleRate, chunk)
+				}) {
+					s.decode(liveType)
+				}
 			}
 		}
 		if err != nil {
@@ -570,8 +661,8 @@ func (s *utteranceSession) finish() {
 	writeWavAndManifestAsync(s.datasetDir, pcmCopy, finalText)
 }
 
-func runTestWav(rec *sherpa.OnlineRecognizer, punc *sherpa.OnlinePunctuation, rules []glossaryRule, proc PostProcessor, wavPath string) int {
-	text, dur, elapsed, err := transcribeWav(rec, punc, rules, proc, wavPath)
+func runTestWav(rec *sherpa.OnlineRecognizer, punc *sherpa.OnlinePunctuation, vad *sherpa.VoiceActivityDetector, rules []glossaryRule, proc PostProcessor, wavPath string) int {
+	text, dur, elapsed, err := transcribeWav(rec, punc, vad, rules, proc, wavPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to transcribe wav %s: %v\n", wavPath, err)
 		return 1
@@ -593,6 +684,7 @@ func main() {
 	testLLM := flag.String("test-llm", "", "Send text to the configured LLM endpoint and exit")
 	modelDirFlag := flag.String("model-dir", defaultModelDir(), "Path to sherpa-onnx model directory")
 	punctDirFlag := flag.String("punct-dir", envOr("APE_PTT_PUNCT_DIR", defaultPunctDir()), "Path to sherpa-onnx online punctuation directory for end-of-utterance punctuation (empty to disable)")
+	vadFlag := flag.String("vad-model", envOr("APE_PTT_VAD_MODEL", defaultVadPath()), "Path to silero_vad.onnx for silence gating (empty to disable)")
 	audioSourceFlag := flag.String("audio-source", envOr("APE_PTT_AUDIO_SOURCE", "default"), "Audio input source name (Linux PipeWire/PulseAudio; 'default' on Windows)")
 	glossaryFlag := flag.String("glossary", envOr("APE_PTT_GLOSSARY", defaultGlossaryPath()), "Path to glossary JSON (empty to disable)")
 	datasetFlag := flag.String("dataset-dir", envOr("APE_PTT_DATASET_DIR", defaultDatasetDir()), "Directory for WAV + manifest.jsonl capture (empty to disable)")
@@ -645,21 +737,39 @@ func main() {
 	if punc != nil {
 		defer sherpa.DeleteOnlinePunctuation(punc)
 	}
+	vadSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "vad-model" {
+			vadSet = true
+		}
+	})
+	vadPath := *vadFlag
+	if !vadSet && vadPath == "" {
+		sibling := filepath.Join(filepath.Dir(*modelDirFlag), "silero_vad.onnx")
+		if _, err := os.Stat(sibling); err == nil {
+			vadPath = sibling
+		}
+	}
+	vad := buildVAD(vadPath)
+	if vad != nil {
+		defer sherpa.DeleteVoiceActivityDetector(vad)
+	}
 	logMsg(
-		"Model loaded in %.2fs (model=%s, chunk=%dms, glossary=%d, punct=%v, llm=%v).",
+		"Model loaded in %.2fs (model=%s, chunk=%dms, glossary=%d, punct=%v, vad=%v, llm=%v).",
 		time.Since(t0).Seconds(),
 		filepath.Base(*modelDirFlag),
 		*chunkMs,
 		len(rules),
 		punc != nil,
+		vad != nil,
 		proc.Enabled(),
 	)
 
 	if *testWav != "" {
-		os.Exit(runTestWav(rec, punc, rules, proc, *testWav))
+		os.Exit(runTestWav(rec, punc, vad, rules, proc, *testWav))
 	}
 	if *benchManifest != "" {
-		os.Exit(runBench(rec, punc, rules, proc, *benchManifest))
+		os.Exit(runBench(rec, punc, vad, rules, proc, *benchManifest))
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -680,7 +790,7 @@ func main() {
 			return
 		case ev := <-events:
 			if ev.pressed && active == nil {
-				sess, err := startUtterance(rec, punc, rulesOrRefresh(glossary), proc, *audioSourceFlag, *datasetFlag, chunkBytes)
+				sess, err := startUtterance(rec, punc, vad, rulesOrRefresh(glossary), proc, *audioSourceFlag, *datasetFlag, chunkBytes)
 				if err != nil {
 					logMsg("failed to start capture: %v", err)
 					continue
