@@ -93,7 +93,7 @@ func defaultDatasetDir() string {
 	return filepath.Join(home, "voice-dataset")
 }
 
-func buildRecognizer(modelDir string, threads int) *sherpa.OnlineRecognizer {
+func buildRecognizer(modelDir string, threads int, blankPenalty float32) *sherpa.OnlineRecognizer {
 	cfg := sherpa.OnlineRecognizerConfig{
 		FeatConfig: sherpa.FeatureConfig{
 			SampleRate: sampleRate,
@@ -110,6 +110,7 @@ func buildRecognizer(modelDir string, threads int) *sherpa.OnlineRecognizer {
 			Provider:   "cpu",
 		},
 		DecodingMethod: "greedy_search",
+		BlankPenalty:   blankPenalty,
 	}
 	rec := sherpa.NewOnlineRecognizer(&cfg)
 	if rec == nil {
@@ -570,50 +571,10 @@ func (s *utteranceSession) finish() {
 }
 
 func runTestWav(rec *sherpa.OnlineRecognizer, punc *sherpa.OnlinePunctuation, rules []glossaryRule, proc PostProcessor, wavPath string) int {
-	data, err := os.ReadFile(wavPath)
-	if err != nil || len(data) < 44 {
-		fmt.Fprintf(os.Stderr, "failed to read wav %s: %v\n", wavPath, err)
+	text, dur, elapsed, err := transcribeWav(rec, punc, rules, proc, wavPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to transcribe wav %s: %v\n", wavPath, err)
 		return 1
-	}
-	pos := 12
-	var pcm []byte
-	for pos+8 <= len(data) {
-		id := string(data[pos : pos+4])
-		sz := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
-		if id == "data" && pos+8+sz <= len(data) {
-			pcm = data[pos+8 : pos+8+sz]
-			break
-		}
-		pos += 8 + sz
-	}
-	if pcm == nil {
-		pcm = data[44:]
-	}
-	sr := int(binary.LittleEndian.Uint32(data[24:28]))
-	samples := pcmToFloat32(pcm)
-	dur := float64(len(samples)) / float64(sr)
-
-	stream := sherpa.NewOnlineStream(rec)
-	defer sherpa.DeleteOnlineStream(stream)
-
-	t0 := time.Now()
-	stream.AcceptWaveform(sr, samples)
-	stream.AcceptWaveform(sr, make([]float32, sr*6/5))
-	stream.InputFinished()
-	for rec.IsReady(stream) {
-		rec.Decode(stream)
-	}
-	res := rec.GetResult(stream)
-	elapsed := time.Since(t0).Seconds()
-	text := applyGlossary(res.Text, rules)
-	if proc.Enabled() && strings.TrimSpace(text) != "" {
-		if polished, err := proc.Process(context.Background(), text); err == nil {
-			text = polished
-		} else {
-			logMsg("warning: llm post-process failed: %v", err)
-		}
-	} else if endP := trailingPunct(text, punc); endP != "" {
-		text = strings.TrimRight(text, " ") + endP
 	}
 	fmt.Printf("text: %s\naudio=%.2fs elapsed=%.3fs rtf=%.3f\n", text, dur, elapsed, elapsed/dur)
 	return 0
@@ -628,6 +589,7 @@ func rulesOrRefresh(g *glossaryCache) []glossaryRule {
 
 func main() {
 	testWav := flag.String("test", "", "Transcribe a WAV file and exit")
+	benchManifest := flag.String("bench", "", "Run WER/CER/RTF benchmark over a NeMo manifest.jsonl and exit")
 	testLLM := flag.String("test-llm", "", "Send text to the configured LLM endpoint and exit")
 	modelDirFlag := flag.String("model-dir", defaultModelDir(), "Path to sherpa-onnx model directory")
 	punctDirFlag := flag.String("punct-dir", envOr("APE_PTT_PUNCT_DIR", defaultPunctDir()), "Path to sherpa-onnx online punctuation directory for end-of-utterance punctuation (empty to disable)")
@@ -637,6 +599,7 @@ func main() {
 	keyCodeFlag := flag.Int("key-code", defaultPTTKeyCode(), "Push-to-talk key code (183 = Linux KEY_F13, 124 = Windows VK_F13)")
 	threadsFlag := flag.Int("threads", 4, "ONNX Runtime CPU threads")
 	chunkMs := flag.Int("chunk-ms", defaultChunkMs, "Audio read chunk size in ms")
+	blankPenalty := flag.Float64("blank-penalty", 0.0, "Transducer blank token penalty (positive reduces dropped words on fast speech)")
 
 	llmURL := flag.String("llm-url", envOr("APE_PTT_LLM_URL", ""), "OpenAI-compatible base or /chat/completions URL (empty = live typing)")
 	llmModel := flag.String("llm-model", envOr("APE_PTT_LLM_MODEL", ""), "Model name for the LLM endpoint")
@@ -669,7 +632,7 @@ func main() {
 	glossary := &glossaryCache{path: *glossaryFlag}
 	rules := glossary.get()
 
-	rec := buildRecognizer(*modelDirFlag, *threadsFlag)
+	rec := buildRecognizer(*modelDirFlag, *threadsFlag, float32(*blankPenalty))
 	defer sherpa.DeleteOnlineRecognizer(rec)
 	punctDir := *punctDirFlag
 	if punctDir == "" {
@@ -694,6 +657,9 @@ func main() {
 
 	if *testWav != "" {
 		os.Exit(runTestWav(rec, punc, rules, proc, *testWav))
+	}
+	if *benchManifest != "" {
+		os.Exit(runBench(rec, punc, rules, proc, *benchManifest))
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
