@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -423,5 +424,48 @@ func TestDedupStutter(t *testing.T) {
 	}
 	if isShortTap(280 * time.Millisecond) {
 		t.Fatal("expected 280ms to be a hold, not a tap")
+	}
+}
+
+func TestUtteranceGatePreservesOrder(t *testing.T) {
+	g := newUtteranceGate()
+	ids := []uint64{g.issue(), g.issue(), g.issue()}
+	var (
+		mu  sync.Mutex
+		got []uint64
+		wg  sync.WaitGroup
+	)
+	for _, idx := range []int{2, 0, 1} {
+		id := ids[idx]
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			g.wait(id)
+			mu.Lock()
+			got = append(got, id)
+			mu.Unlock()
+			g.advance(id)
+		}(id)
+	}
+	wg.Wait()
+	if len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 2 {
+		t.Fatalf("gate order = %v, want [0 1 2]", got)
+	}
+}
+
+func TestAudioHubPublishCopiesActiveFrame(t *testing.T) {
+	h := &audioHub{ring: newPCMRingBuffer(4)}
+	_, ch, detach := h.begin()
+	defer detach()
+	buf := []byte{1, 2, 3, 4}
+	h.publish(buf)
+	buf[0] = 9 // caller reuse must not mutate queued frame
+	select {
+	case frame := <-ch:
+		if len(frame) != 4 || frame[0] != 1 || frame[3] != 4 {
+			t.Fatalf("queued frame = %v, want [1 2 3 4]", frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for published frame")
 	}
 }

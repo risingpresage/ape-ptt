@@ -22,7 +22,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const evKey = 0x01
+const (
+	evKey          = 0x01
+	externalCmdTTL = 15 * time.Second
+)
 
 func defaultPTTKeyCode() int {
 	return 183 // KEY_F13
@@ -44,11 +47,22 @@ func defaultGlossaryDir() string {
 	return filepath.Join(home, ".config", "ape-ptt")
 }
 
+func runExternal(timeout time.Duration, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	return cmd.Run()
+}
+
 func typeText(text string) {
 	if text == "" {
 		return
 	}
-	cmd := exec.Command("ydotool", "type", "-d", "2", "-H", "2", "-e", "0", "-f", "-")
+	ctx, cancel := context.WithTimeout(context.Background(), externalCmdTTL)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ydotool", "type", "-d", "2", "-H", "2", "-e", "0", "-f", "-")
+	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Stdin = strings.NewReader(text)
 	if err := cmd.Run(); err != nil {
 		logMsg("warning: ydotool type failed: %v", err)
@@ -64,7 +78,7 @@ func sendBackspaces(count int) {
 	for i := 0; i < count; i++ {
 		args = append(args, "14:1", "14:0")
 	}
-	if err := exec.Command("ydotool", args...).Run(); err != nil {
+	if err := runExternal(externalCmdTTL, "ydotool", args...); err != nil {
 		logMsg("warning: ydotool key failed: %v", err)
 	}
 }
@@ -76,7 +90,7 @@ func sendNewline(shiftEnter bool) {
 	} else {
 		args = append(args, "28:1", "28:0")
 	}
-	if err := exec.Command("ydotool", args...).Run(); err != nil {
+	if err := runExternal(externalCmdTTL, "ydotool", args...); err != nil {
 		logMsg("warning: ydotool key failed: %v", err)
 	}
 }
@@ -105,7 +119,7 @@ func getActiveWindow() (string, string) {
 func alertMutedMic() {
 	logMsg("warning: mic appears muted (no audio detected)")
 	go func() {
-		if err := exec.Command("notify-send", "-u", "normal", "ape-ptt", "Mic appears muted (no audio detected)").Run(); err != nil {
+		if err := runExternal(5*time.Second, "notify-send", "-u", "normal", "ape-ptt", "Mic appears muted (no audio detected)"); err != nil {
 			logMsg("warning: notify-send failed: %v", err)
 		}
 	}()

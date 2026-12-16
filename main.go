@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -735,6 +736,7 @@ type audioHub struct {
 	stopOnce   sync.Once
 	cancel     context.CancelFunc
 	doneCh     chan struct{}
+	lastFrame  atomic.Int64
 }
 
 func startAudioHub(parent context.Context, source string, prerollMs, frameBytes int) *audioHub {
@@ -770,15 +772,17 @@ func (h *audioHub) publish(frame []byte) {
 	if h.active == nil {
 		return
 	}
+	owned := make([]byte, len(frame))
+	copy(owned, frame)
 	select {
-	case h.active.ch <- frame:
+	case h.active.ch <- owned:
 	default:
 		select {
 		case <-h.active.ch:
 		default:
 		}
 		select {
-		case h.active.ch <- frame:
+		case h.active.ch <- owned:
 		default:
 		}
 	}
@@ -834,6 +838,7 @@ func (h *audioHub) run(ctx context.Context) {
 			h.ring.Reset()
 		}
 		h.mu.Unlock()
+		h.lastFrame.Store(time.Now().UnixNano())
 		if !started {
 			logMsg("Audio capture started (source=%s, preroll=%dms).", h.source, h.prerollMs)
 			started = true
@@ -855,12 +860,11 @@ func (h *audioHub) run(ctx context.Context) {
 				if n > 0 {
 					usable := n - n%2
 					if usable > 0 {
-						frame := make([]byte, usable)
-						copy(frame, buf[:usable])
+						h.publish(buf[:usable])
+						h.lastFrame.Store(time.Now().UnixNano())
 						select {
-						case readCh <- audioRead{data: frame}:
-						case <-capCtx.Done():
-							return
+						case readCh <- audioRead{}:
+						default:
 						}
 					}
 				}
@@ -888,6 +892,11 @@ func (h *audioHub) run(ctx context.Context) {
 				cleanup()
 				return
 			case <-idle.C:
+				last := time.Unix(0, h.lastFrame.Load())
+				if remaining := captureIdleTimeout - time.Since(last); remaining > 0 {
+					idle.Reset(remaining)
+					continue
+				}
 				logMsg("warning: audio capture stalled; restarting")
 				cleanup()
 				restart = true
@@ -900,7 +909,7 @@ func (h *audioHub) run(ctx context.Context) {
 					}
 					logMsg("warning: audio capture ended: %v (retrying)", rr.err)
 					restart = true
-				} else if len(rr.data) > 0 {
+				} else {
 					if !idle.Stop() {
 						select {
 						case <-idle.C:
@@ -908,7 +917,6 @@ func (h *audioHub) run(ctx context.Context) {
 						}
 					}
 					idle.Reset(captureIdleTimeout)
-					h.publish(rr.data)
 				}
 			}
 		}
@@ -1123,15 +1131,76 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 	}()
 }
 
+type dictationState struct {
+	lastEndTime             time.Time
+	lastWindowKey           string
+	lastEndedWithWhitespace bool
+	lastInsertedRunes       int
+}
+
+type utteranceGate struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	next uint64
+	turn uint64
+}
+
+func newUtteranceGate() *utteranceGate {
+	g := &utteranceGate{}
+	g.cond = sync.NewCond(&g.mu)
+	return g
+}
+
+func (g *utteranceGate) issue() uint64 {
+	g.mu.Lock()
+	id := g.next
+	g.next++
+	g.mu.Unlock()
+	return id
+}
+
+func (g *utteranceGate) wait(id uint64) {
+	g.mu.Lock()
+	for g.turn != id {
+		g.cond.Wait()
+	}
+	g.mu.Unlock()
+}
+
+func (g *utteranceGate) advance(id uint64) {
+	g.mu.Lock()
+	if g.turn == id {
+		g.turn++
+		g.cond.Broadcast()
+	}
+	g.mu.Unlock()
+}
+
+type audioCaptureHandle struct {
+	preroll []byte
+	audioCh <-chan []byte
+	detach  func()
+}
+
+func beginAudioCapture(hub *audioHub) *audioCaptureHandle {
+	if hub != nil {
+		preroll, audioCh, detach := hub.begin()
+		return &audioCaptureHandle{preroll: preroll, audioCh: audioCh, detach: detach}
+	}
+	ch := make(chan []byte)
+	close(ch)
+	return &audioCaptureHandle{audioCh: ch, detach: func() {}}
+}
+
 type utteranceOptions struct {
-	shiftEnter        bool
-	dedupStutter      bool
-	windowKey         string
-	startTime         time.Time
-	spacingEligible   bool
-	prevWindowKey     string
-	prevEndTime       time.Time
-	prevInsertedRunes int
+	shiftEnter   bool
+	dedupStutter bool
+	windowKey    string
+	startTime    time.Time
+	capture      *audioCaptureHandle
+	gate         *utteranceGate
+	state        *dictationState
+	wg           *sync.WaitGroup
 }
 
 type utteranceResult struct {
@@ -1155,7 +1224,6 @@ type utteranceSession struct {
 	preroll    []byte
 	audioCh    <-chan []byte
 	detach     func()
-	doneCh     chan struct{}
 	pcmBuf     bytes.Buffer
 	pending    []byte
 	samples    []float32
@@ -1177,6 +1245,12 @@ type utteranceSession struct {
 	mutedAlerted      bool
 	scratchAtEnd      bool
 	scratchStandalone bool
+
+	gate          *utteranceGate
+	gateID        uint64
+	state         *dictationState
+	wg            *sync.WaitGroup
+	releaseUnixNs atomic.Int64
 }
 
 func startUtterance(
@@ -1185,53 +1259,115 @@ func startUtterance(
 	vad *sherpa.VoiceActivityDetector,
 	rules []glossaryRule,
 	proc PostProcessor,
-	hub *audioHub,
 	datasetDir string,
 	chunkBytes int,
 	opts utteranceOptions,
 ) (*utteranceSession, error) {
-	var preroll []byte
-	var audioCh <-chan []byte
-	detach := func() {}
-	if hub != nil {
-		preroll, audioCh, detach = hub.begin()
-	} else {
-		ch := make(chan []byte)
-		close(ch)
-		audioCh = ch
+	capture := opts.capture
+	if capture == nil {
+		capture = beginAudioCapture(nil)
 	}
 	if opts.startTime.IsZero() {
 		opts.startTime = time.Now()
 	}
 	s := &utteranceSession{
-		rec:               rec,
-		punc:              punc,
-		vad:               newVadGate(vad),
-		stream:            sherpa.NewOnlineStream(rec),
-		rules:             rules,
-		proc:              proc,
-		datasetDir:        datasetDir,
-		chunkBytes:        chunkBytes,
-		preroll:           preroll,
-		audioCh:           audioCh,
-		detach:            detach,
-		doneCh:            make(chan struct{}),
-		shiftEnter:        opts.shiftEnter,
-		dedup:             opts.dedupStutter,
-		windowKey:         opts.windowKey,
-		startTime:         opts.startTime,
-		spacingEligible:   opts.spacingEligible,
-		prevWindowKey:     opts.prevWindowKey,
-		prevEndTime:       opts.prevEndTime,
-		prevInsertedRunes: opts.prevInsertedRunes,
+		rec:        rec,
+		punc:       punc,
+		vad:        newVadGate(vad),
+		stream:     sherpa.NewOnlineStream(rec),
+		rules:      rules,
+		proc:       proc,
+		datasetDir: datasetDir,
+		chunkBytes: chunkBytes,
+		preroll:    capture.preroll,
+		audioCh:    capture.audioCh,
+		detach:     capture.detach,
+		shiftEnter: opts.shiftEnter,
+		dedup:      opts.dedupStutter,
+		windowKey:  opts.windowKey,
+		startTime:  opts.startTime,
+		gate:       opts.gate,
+		state:      opts.state,
+		wg:         opts.wg,
 	}
 	if !proc.Enabled() {
 		s.typeCh = make(chan string, 1)
 		s.typeDone = make(chan struct{})
 		go s.typeLoop()
 	}
-	go s.run()
+	if opts.gate != nil {
+		s.gateID = opts.gate.issue()
+	}
+	if opts.wg != nil {
+		opts.wg.Add(1)
+	}
+	go s.runPipeline()
 	return s, nil
+}
+
+func (s *utteranceSession) release() {
+	if s == nil {
+		return
+	}
+	s.releaseUnixNs.CompareAndSwap(0, time.Now().UnixNano())
+	if s.detach != nil {
+		s.detach()
+	}
+}
+
+func (s *utteranceSession) releaseTime() time.Time {
+	ns := s.releaseUnixNs.Load()
+	if ns == 0 {
+		return time.Now()
+	}
+	return time.Unix(0, ns)
+}
+
+func (s *utteranceSession) prepareState() {
+	if s.state == nil {
+		return
+	}
+	s.spacingEligible = withinSpacingWindow(s.startTime, s.state.lastEndTime, s.state.lastWindowKey, s.windowKey, s.state.lastEndedWithWhitespace)
+	s.prevWindowKey = s.state.lastWindowKey
+	s.prevEndTime = s.state.lastEndTime
+	s.prevInsertedRunes = s.state.lastInsertedRunes
+}
+
+func (s *utteranceSession) applyState(res utteranceResult) {
+	st := s.state
+	if st == nil {
+		return
+	}
+	now := s.releaseTime()
+	switch {
+	case res.scratchedPrevious:
+		*st = dictationState{
+			lastEndTime:             now,
+			lastWindowKey:           res.windowKey,
+			lastEndedWithWhitespace: true,
+		}
+	case res.scratched:
+		// Current utterance was removed; leave the previous spacing state intact.
+	case res.insertedText != "":
+		st.lastEndTime = now
+		st.lastWindowKey = res.windowKey
+		st.lastEndedWithWhitespace = endsWithWhitespace(res.insertedText)
+		st.lastInsertedRunes = utf8.RuneCountInString(res.insertedText)
+	}
+}
+
+func (s *utteranceSession) runPipeline() {
+	if s.wg != nil {
+		defer s.wg.Done()
+	}
+	if s.gate != nil {
+		s.gate.wait(s.gateID)
+		defer s.gate.advance(s.gateID)
+	}
+	s.prepareState()
+	s.run()
+	res := s.finalize()
+	s.applyState(res)
 }
 
 func (s *utteranceSession) typeLoop() {
@@ -1357,7 +1493,6 @@ func (s *utteranceSession) ingestPCM(pcm []byte, liveType bool) {
 }
 
 func (s *utteranceSession) run() {
-	defer close(s.doneCh)
 	liveType := !s.proc.Enabled()
 	if len(s.preroll) > 0 {
 		s.ingestPCM(s.preroll, liveType)
@@ -1375,11 +1510,7 @@ func (s *utteranceSession) run() {
 	}
 }
 
-func (s *utteranceSession) finish() utteranceResult {
-	if s.detach != nil {
-		s.detach()
-	}
-	<-s.doneCh
+func (s *utteranceSession) finalize() utteranceResult {
 	s.maybeAlertMuted()
 
 	s.stream.AcceptWaveform(sampleRate, make([]float32, sampleRate*6/5))
@@ -1581,14 +1712,10 @@ func main() {
 	cleanup := startInputWatcher(ctx, *keyCodeFlag, events)
 	defer cleanup()
 
-	type dictationState struct {
-		lastEndTime             time.Time
-		lastWindowKey           string
-		lastEndedWithWhitespace bool
-		lastInsertedRunes       int
-	}
 	var active *utteranceSession
 	var state dictationState
+	gate := newUtteranceGate()
+	var utteranceWG sync.WaitGroup
 	var pressedAt time.Time
 	handsFree := false
 
@@ -1596,28 +1723,15 @@ func main() {
 		if active == nil {
 			return
 		}
-		res := active.finish()
+		active.release()
 		active = nil
 		handsFree = false
-		now := time.Now()
-		switch {
-		case res.scratchedPrevious:
-			state = dictationState{
-				lastEndTime:             now,
-				lastWindowKey:           res.windowKey,
-				lastEndedWithWhitespace: true,
-			}
-		case res.scratched:
-			// Current utterance was removed; leave the previous spacing state intact.
-		case res.insertedText != "":
-			state.lastEndTime = now
-			state.lastWindowKey = res.windowKey
-			state.lastEndedWithWhitespace = endsWithWhitespace(res.insertedText)
-			state.lastInsertedRunes = utf8.RuneCountInString(res.insertedText)
-		}
 	}
 
 	startActive := func(pressTime time.Time) {
+		// Subscribe to the continuous audio hub immediately so key-press latency
+		// cannot clip speech while window/glossary lookup runs.
+		capture := beginAudioCapture(hub)
 		app, title := getActiveWindow()
 		wk := windowKey(app, title)
 		var utRules []glossaryRule
@@ -1627,17 +1741,18 @@ func main() {
 			shiftEnter = set.newlineModeFor(app, title) == "shift_enter"
 		}
 		opts := utteranceOptions{
-			shiftEnter:        shiftEnter,
-			dedupStutter:      *dedupStutterFlag,
-			windowKey:         wk,
-			startTime:         pressTime,
-			spacingEligible:   withinSpacingWindow(pressTime, state.lastEndTime, state.lastWindowKey, wk, state.lastEndedWithWhitespace),
-			prevWindowKey:     state.lastWindowKey,
-			prevEndTime:       state.lastEndTime,
-			prevInsertedRunes: state.lastInsertedRunes,
+			shiftEnter:   shiftEnter,
+			dedupStutter: *dedupStutterFlag,
+			windowKey:    wk,
+			startTime:    pressTime,
+			capture:      capture,
+			gate:         gate,
+			state:        &state,
+			wg:           &utteranceWG,
 		}
-		sess, err := startUtterance(rec, punc, vad, utRules, proc, hub, *datasetFlag, chunkBytes, opts)
+		sess, err := startUtterance(rec, punc, vad, utRules, proc, *datasetFlag, chunkBytes, opts)
 		if err != nil {
+			capture.detach()
 			logMsg("failed to start utterance: %v", err)
 			return
 		}
@@ -1651,6 +1766,7 @@ func main() {
 				finishActive()
 			}
 			hub.stop()
+			utteranceWG.Wait()
 			logMsg("Stopped.")
 			return
 		case ev := <-events:

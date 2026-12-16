@@ -40,6 +40,7 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
    - `--llm-url` unset (default): types live as you speak with zero external calls.
    - `--llm-url` set: decodes silently while held, sends the final transcript once on release to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API), and types the result in one shot. Falls back to raw text on any error or timeout.
 7. **Passive NeMo dataset capture:** On key release, writes 16 kHz mono `.wav` clips and appends NeMo-format `manifest.jsonl` rows in a background goroutine.
+8. **CPU-pressure resilience:** The key-event loop never runs ASR, typing, or LLM work. Utterances finalize asynchronously in a serialized order while the next press is captured immediately and buffered, pending live-typing snapshots coalesce instead of queueing up, idle capture is allocation-free, and external `ydotool` calls are bounded by timeouts.
 
 ## Local-first, with an optional LLM seam
 
