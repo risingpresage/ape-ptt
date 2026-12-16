@@ -1,5 +1,26 @@
 {
-  "open code": "opencode",
-  "code mode": "codemode",
-  "cpu": "CPU"
+  "global": {
+    "open code": "opencode",
+    "code mode": "codemode",
+    "cpu": "CPU",
+    "lameo": "LMAO"
+  },
+  "profiles": [
+    {
+      "match": "(kitty|alacritty|wezterm|foot|vscode|codium|jetbrains|idea|terminal)",
+      "newline_mode": "enter",
+      "rules": {
+        "sass": "SaaS",
+        "open code": "opencode"
+      }
+    },
+    {
+      "match": "(discord|slack|telegram|whatsapp|signal)",
+      "newline_mode": "shift_enter",
+      "rules": {
+        "sass": "SaaS",
+        "brb": "be right back"
+      }
+    }
+  ]
 }

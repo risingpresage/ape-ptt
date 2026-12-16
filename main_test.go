@@ -175,3 +175,253 @@ func TestTrailingPunctFallback(t *testing.T) {
 		t.Fatalf("already punctuated = %q, want ''", got)
 	}
 }
+
+func TestPCMRingBufferWraparoundAndSnapshot(t *testing.T) {
+	r := newPCMRingBuffer(8)
+	if got := r.Snapshot(); got != nil {
+		t.Fatalf("empty snapshot = %v, want nil", got)
+	}
+	r.Write([]byte("abc"))
+	if got := string(r.Snapshot()); got != "abc" {
+		t.Fatalf("partial snapshot = %q, want %q", got, "abc")
+	}
+	r.Write([]byte("defgh"))
+	if got := string(r.Snapshot()); got != "abcdefgh" {
+		t.Fatalf("full snapshot = %q, want %q", got, "abcdefgh")
+	}
+	r.Write([]byte("ij"))
+	if got := string(r.Snapshot()); got != "cdefghij" {
+		t.Fatalf("wrapped snapshot = %q, want %q", got, "cdefghij")
+	}
+	r.Write([]byte("1234567890"))
+	if got := string(r.Snapshot()); got != "34567890" {
+		t.Fatalf("oversized write snapshot = %q, want %q", got, "34567890")
+	}
+	r.Reset()
+	if got := r.Snapshot(); got != nil {
+		t.Fatalf("reset snapshot = %v, want nil", got)
+	}
+	empty := newPCMRingBuffer(0)
+	empty.Write([]byte("ignored"))
+	if got := empty.Snapshot(); got != nil {
+		t.Fatalf("zero-capacity snapshot = %v, want nil", got)
+	}
+	if got := prerollBufferBytes(250); got != 8000 {
+		t.Fatalf("prerollBufferBytes(250) = %d, want 8000", got)
+	}
+	if got := prerollBufferBytes(0); got != 0 {
+		t.Fatalf("prerollBufferBytes(0) = %d, want 0", got)
+	}
+}
+
+func TestGlossaryFlatAndProfiles(t *testing.T) {
+	dir := t.TempDir()
+
+	flatPath := filepath.Join(dir, "flat.json")
+	if err := os.WriteFile(flatPath, []byte("{\"open code\": \"opencode\", \"code\": \"CODE\"}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flat := loadGlossarySet(flatPath)
+	if flat == nil {
+		t.Fatal("flat glossary failed to load")
+	}
+	if got := applyGlossary("I use open code and code", flat.rulesFor("kitty", "bash")); got != "I use opencode and CODE" {
+		t.Fatalf("flat rulesFor = %q", got)
+	}
+	if got := flat.newlineModeFor("discord", "#general"); got != "enter" {
+		t.Fatalf("flat default newline mode = %q, want enter", got)
+	}
+
+	structPath := filepath.Join(dir, "structured.json")
+	structuredJSON := `{
+  "global": {
+    "open code": "opencode",
+    "code": "CODE",
+    "sass": "SASS",
+    "api": "API"
+  },
+  "profiles": [
+    {
+      "match": "(kitty|vscode|jetbrains)",
+      "newline_mode": "enter",
+      "rules": {
+        "sass": "SaaS"
+      }
+    },
+    {
+      "match": "discord|slack",
+      "newline_mode": "shift_enter",
+      "rules": {
+        "brb": "be right back",
+        "sass": "SaaS"
+      }
+    }
+  ]
+}`
+	if err := os.WriteFile(structPath, []byte(structuredJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set := loadGlossarySet(structPath)
+	if set == nil {
+		t.Fatal("structured glossary failed to load")
+	}
+	// Case-insensitive profile match against app+title; profile overrides global on conflict.
+	rules := set.rulesFor("kitty", "vim - config")
+	if got := applyGlossary("open code code sass api", rules); got != "opencode CODE SaaS API" {
+		t.Fatalf("profiled apply = %q, want %q", got, "opencode CODE SaaS API")
+	}
+	if got := set.newlineModeFor("kitty", "vim - config"); got != "enter" {
+		t.Fatalf("kitty newline mode = %q, want enter", got)
+	}
+	// Profile match can come from title as well as app.
+	if got := set.newlineModeFor("firefox", "Discord - chat"); got != "shift_enter" {
+		t.Fatalf("discord title newline mode = %q, want shift_enter", got)
+	}
+	if got := applyGlossary("brb sass", set.rulesFor("slack", "general")); got != "be right back SaaS" {
+		t.Fatalf("discord/chat rules = %q", got)
+	}
+	// Unmatched window keeps global rules and default newline mode.
+	if got := applyGlossary("sass api", set.rulesFor("someapp", "some title")); got != "SASS API" {
+		t.Fatalf("global fallback rules = %q", got)
+	}
+	if got := set.newlineModeFor("someapp", "some title"); got != "enter" {
+		t.Fatalf("global fallback newline mode = %q, want enter", got)
+	}
+	// Longest key must still win after profile merge.
+	if got := applyGlossary("open code code", set.rulesFor("kitty", "bash")); got != "opencode CODE" {
+		t.Fatalf("longest-first merge = %q", got)
+	}
+}
+
+func TestSpokenMacrosAndScratchThat(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"hello new line world", "hello\nworld"},
+		{"hello new paragraph world", "hello\n\nworld"},
+		{"new line", "\n"},
+		{"NEW PARAGRAPH", "\n\n"},
+		{"new line new line", "\n\n"},
+		{"hello world", "hello world"},
+	}
+	for _, tc := range cases {
+		if got := expandSpokenMacros(tc.in); got != tc.want {
+			t.Errorf("expandSpokenMacros(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if !hasTrailingScratchThat("hello world scratch that") {
+		t.Fatal("expected trailing scratch that to be detected")
+	}
+	if !hasTrailingScratchThat("scratch that.") {
+		t.Fatal("expected punctuated scratch that to be detected")
+	}
+	if hasTrailingScratchThat("scratch that idea") {
+		t.Fatal("did not expect mid-sentence scratch that to trigger")
+	}
+	if got := stripTrailingScratchThat("hello world scratch that"); got != "hello world" {
+		t.Fatalf("stripTrailingScratchThat = %q", got)
+	}
+	if got := stripTrailingScratchThat("scratch that"); got != "" {
+		t.Fatalf("standalone stripTrailingScratchThat = %q, want empty", got)
+	}
+}
+
+func TestSmartInterUtteranceSpacing(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	window := windowKey("Helium", "Docs")
+	if window != "helium|docs" {
+		t.Fatalf("windowKey = %q", window)
+	}
+	lastEnd := now.Add(-5 * time.Second)
+	if !shouldPrependSpace(now, lastEnd, window, window, false, "World") {
+		t.Fatal("expected leading space within 30s in same window")
+	}
+	if shouldPrependSpace(now, lastEnd, window, window, true, "World") {
+		t.Fatal("did not expect leading space after whitespace")
+	}
+	if shouldPrependSpace(now, lastEnd, window, windowKey("Discord", "Chat"), false, "World") {
+		t.Fatal("did not expect leading space across different windows")
+	}
+	if shouldPrependSpace(now, lastEnd, window, window, false, ".next") {
+		t.Fatal("did not expect leading space before punctuation")
+	}
+	if shouldPrependSpace(now, lastEnd, window, window, false, " World") {
+		t.Fatal("did not expect leading space before existing whitespace")
+	}
+	if shouldPrependSpace(now, now.Add(-31*time.Second), window, window, false, "World") {
+		t.Fatal("did not expect leading space after 30s")
+	}
+	if shouldPrependSpace(now, time.Time{}, window, window, false, "World") {
+		t.Fatal("did not expect leading space without prior utterance")
+	}
+	if !shouldScratchPrevious(now, now.Add(-4*time.Second), window, window) {
+		t.Fatal("expected standalone scratch that within 5s same window")
+	}
+	if shouldScratchPrevious(now, now.Add(-6*time.Second), window, window) {
+		t.Fatal("did not expect standalone scratch that after 5s")
+	}
+	if shouldScratchPrevious(now, now.Add(-2*time.Second), window, windowKey("Other", "Win")) {
+		t.Fatal("did not expect standalone scratch that in a different window")
+	}
+}
+
+func TestSilentMicThresholdDetection(t *testing.T) {
+	pcm := make([]byte, 8)
+	binary.LittleEndian.PutUint16(pcm[0:2], uint16(10))
+	binary.LittleEndian.PutUint16(pcm[2:4], uint16(0x8000))
+	binary.LittleEndian.PutUint16(pcm[4:6], uint16(500))
+	binary.LittleEndian.PutUint16(pcm[6:8], uint16(0xFFFE))
+	if got := pcmPeakAbs(pcm); got != 32768 {
+		t.Fatalf("pcmPeakAbs = %d, want 32768", got)
+	}
+	quiet := make([]byte, 4)
+	binary.LittleEndian.PutUint16(quiet[0:2], uint16(12))
+	binary.LittleEndian.PutUint16(quiet[2:4], uint16(0xFFF0)) // -16
+	if got := pcmPeakAbs(quiet); got != 16 {
+		t.Fatalf("pcmPeakAbs quiet = %d, want 16", got)
+	}
+	if got := updatePeakAbs(20, quiet); got != 20 {
+		t.Fatalf("updatePeakAbs = %d, want 20", got)
+	}
+	if !isMutedMic(49, 1601*time.Millisecond) {
+		t.Fatal("expected muted mic detection below threshold 50 held >1.5s")
+	}
+	if isMutedMic(50, 2*time.Second) {
+		t.Fatal("peak 50 should not count as muted")
+	}
+	if isMutedMic(10, 1500*time.Millisecond) {
+		t.Fatal("hold of exactly 1.5s should not count as >1.5s")
+	}
+	if isMutedMic(100, 3*time.Second) {
+		t.Fatal("audible signal should not count as muted")
+	}
+}
+
+func TestDedupStutter(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"the the the", "the"},
+		{"I I", "I"},
+		{"I think that that is fine", "I think that is fine"},
+		{"kind of thing kind of thing", "kind of thing"},
+		{"kind of thing kind of thing.", "kind of thing."},
+		{"Hello hello.", "Hello."},
+		{"The the cat sat", "The cat sat"},
+		{"the cat sat on the mat", "the cat sat on the mat"},
+	}
+	for _, tc := range cases {
+		if got := dedupStutter(tc.in); got != tc.want {
+			t.Errorf("dedupStutter(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if !isShortTap(100 * time.Millisecond) {
+		t.Fatal("expected short tap <280ms")
+	}
+	if isShortTap(280 * time.Millisecond) {
+		t.Fatal("expected 280ms to be a hold, not a tap")
+	}
+}

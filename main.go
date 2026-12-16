@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
@@ -28,6 +29,16 @@ const (
 	maxDatasetBytes  = sampleRate * 2 * 300 // 5 minutes max per clip (9.6 MB)
 	defaultModelName = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 	defaultPunctName = "sherpa-onnx-online-punct-en-2024-08-06"
+
+	defaultPrerollMs     = 250
+	audioFrameMs         = 20
+	mutedHoldThreshold   = 1500 * time.Millisecond
+	mutedPeakThreshold   = 50
+	smartSpacingWindow   = 30 * time.Second
+	scratchPrevWindow    = 5 * time.Second
+	tapToggleThreshold   = 280 * time.Millisecond
+	captureIdleTimeout   = 3 * time.Second
+	audioSubBufferFrames = 1024
 )
 
 type glossaryRule struct {
@@ -287,12 +298,95 @@ func trailingPunct(raw string, punc *sherpa.OnlinePunctuation) string {
 	return "."
 }
 
+type glossaryProfile struct {
+	Match       string            `json:"match"`
+	NewlineMode string            `json:"newline_mode"`
+	Rules       map[string]string `json:"rules"`
+	re          *regexp.Regexp
+}
+
+type glossarySet struct {
+	global   map[string]string
+	profiles []glossaryProfile
+}
+
+func trimRuleMap(raw map[string]string) map[string]string {
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if key := strings.TrimSpace(k); key != "" {
+			out[key] = v
+		}
+	}
+	return out
+}
+
 func compileGlossaryRule(pattern, replacement string) glossaryRule {
 	re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(strings.TrimSpace(pattern)) + `\b`)
 	return glossaryRule{re: re, repl: replacement}
 }
 
-func loadGlossary(path string) []glossaryRule {
+func parseGlossaryBytes(data []byte, path string) *glossarySet {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		logMsg("warning: failed to parse %s: %v", path, err)
+		return nil
+	}
+	flat := true
+	for _, v := range raw {
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			flat = false
+			break
+		}
+	}
+	if flat {
+		global := make(map[string]string, len(raw))
+		for k, v := range raw {
+			var s string
+			if err := json.Unmarshal(v, &s); err == nil {
+				if key := strings.TrimSpace(k); key != "" {
+					global[key] = s
+				}
+			}
+		}
+		return &glossarySet{global: global}
+	}
+
+	var structured struct {
+		Global   map[string]string `json:"global"`
+		Profiles []glossaryProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(data, &structured); err != nil {
+		logMsg("warning: failed to parse %s: %v", path, err)
+		return nil
+	}
+	set := &glossarySet{global: trimRuleMap(structured.Global)}
+	for _, p := range structured.Profiles {
+		p.Match = strings.TrimSpace(p.Match)
+		if p.Match == "" {
+			continue
+		}
+		re, err := regexp.Compile("(?i)" + p.Match)
+		if err != nil {
+			logMsg("warning: invalid glossary profile match %q in %s: %v", p.Match, path, err)
+			continue
+		}
+		p.re = re
+		p.NewlineMode = strings.ToLower(strings.TrimSpace(p.NewlineMode))
+		if p.NewlineMode == "" {
+			p.NewlineMode = "enter"
+		}
+		if p.NewlineMode != "enter" && p.NewlineMode != "shift_enter" {
+			logMsg("warning: invalid newline_mode %q in profile %q (using enter)", p.NewlineMode, p.Match)
+			p.NewlineMode = "enter"
+		}
+		p.Rules = trimRuleMap(p.Rules)
+		set.profiles = append(set.profiles, p)
+	}
+	return set
+}
+
+func loadGlossarySet(path string) *glossarySet {
 	if path == "" {
 		return nil
 	}
@@ -300,21 +394,19 @@ func loadGlossary(path string) []glossaryRule {
 	if err != nil {
 		return nil
 	}
-	var raw map[string]string
-	if err := json.Unmarshal(data, &raw); err != nil {
-		logMsg("warning: failed to parse %s: %v", path, err)
-		return nil
-	}
+	return parseGlossaryBytes(data, path)
+}
+
+func compileGlossaryRules(raw map[string]string) []glossaryRule {
 	keys := make([]string, 0, len(raw))
 	for k := range raw {
-		if strings.TrimSpace(k) != "" {
-			keys = append(keys, k)
+		if key := strings.TrimSpace(k); key != "" {
+			keys = append(keys, key)
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		li, lj := len(strings.TrimSpace(keys[i])), len(strings.TrimSpace(keys[j]))
-		if li != lj {
-			return li > lj
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
 		}
 		return keys[i] < keys[j]
 	})
@@ -325,6 +417,55 @@ func loadGlossary(path string) []glossaryRule {
 	return rules
 }
 
+func (g *glossarySet) globalRules() []glossaryRule {
+	if g == nil {
+		return nil
+	}
+	return compileGlossaryRules(g.global)
+}
+
+func (g *glossarySet) matchWindow(app, title string) (map[string]string, string) {
+	merged := make(map[string]string)
+	mode := "enter"
+	if g == nil {
+		return merged, mode
+	}
+	for k, v := range g.global {
+		merged[k] = v
+	}
+	target := strings.TrimSpace(app + " " + title)
+	for _, p := range g.profiles {
+		if p.re == nil || !p.re.MatchString(target) {
+			continue
+		}
+		for k, v := range p.Rules {
+			merged[k] = v
+		}
+		if p.NewlineMode == "enter" || p.NewlineMode == "shift_enter" {
+			mode = p.NewlineMode
+		}
+	}
+	return merged, mode
+}
+
+func (g *glossarySet) rulesFor(app, title string) []glossaryRule {
+	merged, _ := g.matchWindow(app, title)
+	return compileGlossaryRules(merged)
+}
+
+func (g *glossarySet) newlineModeFor(app, title string) string {
+	_, mode := g.matchWindow(app, title)
+	return mode
+}
+
+func loadGlossary(path string) []glossaryRule {
+	set := loadGlossarySet(path)
+	if set == nil {
+		return nil
+	}
+	return set.globalRules()
+}
+
 func applyGlossary(text string, rules []glossaryRule) string {
 	out := text
 	for _, r := range rules {
@@ -333,26 +474,497 @@ func applyGlossary(text string, rules []glossaryRule) string {
 	return out
 }
 
+func prerollBufferBytes(ms int) int {
+	if ms <= 0 {
+		return 0
+	}
+	n := sampleRate * 2 * ms / 1000
+	return n &^ 1
+}
+
+type pcmRingBuffer struct {
+	buf    []byte
+	write  int
+	filled int
+}
+
+func newPCMRingBuffer(maxBytes int) *pcmRingBuffer {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	return &pcmRingBuffer{buf: make([]byte, maxBytes)}
+}
+
+func (r *pcmRingBuffer) Reset() {
+	if r == nil {
+		return
+	}
+	r.write = 0
+	r.filled = 0
+}
+
+func (r *pcmRingBuffer) Write(p []byte) {
+	if r == nil || len(r.buf) == 0 || len(p) == 0 {
+		return
+	}
+	if len(p) >= len(r.buf) {
+		copy(r.buf, p[len(p)-len(r.buf):])
+		r.write = 0
+		r.filled = len(r.buf)
+		return
+	}
+	n := copy(r.buf[r.write:], p)
+	if n < len(p) {
+		copy(r.buf, p[n:])
+	}
+	r.write = (r.write + len(p)) % len(r.buf)
+	r.filled += len(p)
+	if r.filled > len(r.buf) {
+		r.filled = len(r.buf)
+	}
+}
+
+func (r *pcmRingBuffer) Snapshot() []byte {
+	if r == nil || r.filled == 0 {
+		return nil
+	}
+	out := make([]byte, r.filled)
+	if r.filled < len(r.buf) {
+		copy(out, r.buf[:r.filled])
+		return out
+	}
+	n := copy(out, r.buf[r.write:])
+	copy(out[n:], r.buf[:r.write])
+	return out
+}
+
+var (
+	scratchThatTrailingRe = regexp.MustCompile(`(?i)\bscratch\s+that\b[[:space:][:punct:]]*$`)
+	newParagraphRe        = regexp.MustCompile(`(?i)\s*\bnew\s+paragraph\b\s*`)
+	newLineRe             = regexp.MustCompile(`(?i)\s*\bnew\s+line\b\s*`)
+	wordSpanRe            = regexp.MustCompile(`[\p{L}\p{N}']+`)
+)
+
+func hasTrailingScratchThat(text string) bool {
+	return scratchThatTrailingRe.MatchString(text)
+}
+
+func stripTrailingScratchThat(text string) string {
+	return strings.TrimSpace(scratchThatTrailingRe.ReplaceAllString(text, ""))
+}
+
+func expandSpokenMacros(text string) string {
+	out := newParagraphRe.ReplaceAllString(text, "\n\n")
+	out = newLineRe.ReplaceAllString(out, "\n")
+	return out
+}
+
+type wordSpan struct {
+	start int
+	end   int
+	norm  string
+}
+
+func tokenizeWords(s string) []wordSpan {
+	idxs := wordSpanRe.FindAllStringIndex(s, -1)
+	words := make([]wordSpan, 0, len(idxs))
+	for _, idx := range idxs {
+		norm := strings.ToLower(s[idx[0]:idx[1]])
+		if norm == "" {
+			continue
+		}
+		words = append(words, wordSpan{start: idx[0], end: idx[1], norm: norm})
+	}
+	return words
+}
+
+func onlyWhitespace(s string) bool {
+	for _, r := range s {
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// dedupStutter deterministically collapses repeated consecutive words and
+// repeated 2-3 word stutters while preserving the first occurrence and trailing punctuation.
+func dedupStutter(text string) string {
+	for {
+		changed := false
+		words := tokenizeWords(text)
+		for n := 3; n >= 1 && !changed; n-- {
+			for i := 0; i+2*n <= len(words); i++ {
+				contiguous := true
+				for k := i; k < i+2*n-1; k++ {
+					if !onlyWhitespace(text[words[k].end:words[k+1].start]) {
+						contiguous = false
+						break
+					}
+				}
+				if !contiguous {
+					continue
+				}
+				match := true
+				for k := 0; k < n; k++ {
+					if words[i+k].norm != words[i+n+k].norm {
+						match = false
+						break
+					}
+				}
+				if !match {
+					continue
+				}
+				start := words[i+n-1].end
+				end := words[i+2*n-1].end
+				text = text[:start] + text[end:]
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return text
+		}
+	}
+}
+
+func windowKey(app, title string) string {
+	return strings.ToLower(strings.TrimSpace(app)) + "|" + strings.ToLower(strings.TrimSpace(title))
+}
+
+func textNeedsLeadingSpace(text string) bool {
+	if text == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(text)
+	return !unicode.IsSpace(r) && !unicode.IsPunct(r)
+}
+
+func withinSpacingWindow(now, lastEnd time.Time, lastWindow, currentWindow string, lastEndedWithWhitespace bool) bool {
+	if lastEnd.IsZero() || lastEndedWithWhitespace {
+		return false
+	}
+	if lastWindow != currentWindow {
+		return false
+	}
+	if now.Before(lastEnd) {
+		return false
+	}
+	return now.Sub(lastEnd) <= smartSpacingWindow
+}
+
+func shouldPrependSpace(now, lastEnd time.Time, lastWindow, currentWindow string, lastEndedWithWhitespace bool, nextText string) bool {
+	return withinSpacingWindow(now, lastEnd, lastWindow, currentWindow, lastEndedWithWhitespace) && textNeedsLeadingSpace(nextText)
+}
+
+func shouldScratchPrevious(now, lastEnd time.Time, lastWindow, currentWindow string) bool {
+	if lastEnd.IsZero() || lastWindow != currentWindow {
+		return false
+	}
+	if now.Before(lastEnd) {
+		return false
+	}
+	return now.Sub(lastEnd) <= scratchPrevWindow
+}
+
+func endsWithWhitespace(text string) bool {
+	if text == "" {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(text)
+	return unicode.IsSpace(r)
+}
+
+func pcmPeakAbs(pcm []byte) int {
+	peak := 0
+	usable := len(pcm) - len(pcm)%2
+	for i := 0; i < usable; i += 2 {
+		v := int(int16(binary.LittleEndian.Uint16(pcm[i : i+2])))
+		if v < 0 {
+			v = -v
+		}
+		if v > peak {
+			peak = v
+		}
+	}
+	return peak
+}
+
+func updatePeakAbs(current int, pcm []byte) int {
+	if p := pcmPeakAbs(pcm); p > current {
+		return p
+	}
+	return current
+}
+
+func isMutedMic(peak int, held time.Duration) bool {
+	return held > mutedHoldThreshold && peak < mutedPeakThreshold
+}
+
+func isShortTap(held time.Duration) bool {
+	return held >= 0 && held < tapToggleThreshold
+}
+
+type audioRead struct {
+	data []byte
+	err  error
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+type audioSubscription struct {
+	ch chan []byte
+}
+
+type audioHub struct {
+	mu         sync.Mutex
+	ring       *pcmRingBuffer
+	active     *audioSubscription
+	source     string
+	frameBytes int
+	prerollMs  int
+	stopOnce   sync.Once
+	cancel     context.CancelFunc
+	doneCh     chan struct{}
+}
+
+func startAudioHub(parent context.Context, source string, prerollMs, frameBytes int) *audioHub {
+	ctx, cancel := context.WithCancel(parent)
+	h := &audioHub{
+		ring:       newPCMRingBuffer(prerollBufferBytes(prerollMs)),
+		source:     source,
+		frameBytes: frameBytes,
+		prerollMs:  prerollMs,
+		cancel:     cancel,
+		doneCh:     make(chan struct{}),
+	}
+	go h.run(ctx)
+	return h
+}
+
+func (h *audioHub) stop() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		h.cancel()
+		<-h.doneCh
+	})
+}
+
+func (h *audioHub) publish(frame []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ring != nil {
+		h.ring.Write(frame)
+	}
+	if h.active == nil {
+		return
+	}
+	select {
+	case h.active.ch <- frame:
+	default:
+		select {
+		case <-h.active.ch:
+		default:
+		}
+		select {
+		case h.active.ch <- frame:
+		default:
+		}
+	}
+}
+
+func (h *audioHub) begin() ([]byte, <-chan []byte, func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var preroll []byte
+	if h.ring != nil {
+		preroll = h.ring.Snapshot()
+	}
+	sub := &audioSubscription{ch: make(chan []byte, audioSubBufferFrames)}
+	h.active = sub
+	var once sync.Once
+	detach := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if h.active == sub {
+				h.active = nil
+				close(sub.ch)
+			}
+			h.mu.Unlock()
+		})
+	}
+	return preroll, sub.ch, detach
+}
+
+func (h *audioHub) run(ctx context.Context) {
+	defer close(h.doneCh)
+	retry := 500 * time.Millisecond
+	started := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		pipe, stop, err := startAudioCapture(h.source)
+		if err != nil {
+			logMsg("warning: audio capture failed: %v (retrying)", err)
+			if !sleepContext(ctx, retry) {
+				return
+			}
+			if retry < 5*time.Second {
+				retry *= 2
+				if retry > 5*time.Second {
+					retry = 5 * time.Second
+				}
+			}
+			continue
+		}
+		h.mu.Lock()
+		if h.ring != nil {
+			h.ring.Reset()
+		}
+		h.mu.Unlock()
+		if !started {
+			logMsg("Audio capture started (source=%s, preroll=%dms).", h.source, h.prerollMs)
+			started = true
+		} else {
+			logMsg("Audio capture restarted (source=%s).", h.source)
+		}
+		retry = 500 * time.Millisecond
+
+		capCtx, capCancel := context.WithCancel(ctx)
+		var stopOnce sync.Once
+		doStop := func() { stopOnce.Do(stop) }
+		readerDone := make(chan struct{})
+		readCh := make(chan audioRead, 8)
+		go func() {
+			defer close(readerDone)
+			buf := make([]byte, h.frameBytes)
+			for {
+				n, rerr := io.ReadFull(pipe, buf)
+				if n > 0 {
+					usable := n - n%2
+					if usable > 0 {
+						frame := make([]byte, usable)
+						copy(frame, buf[:usable])
+						select {
+						case readCh <- audioRead{data: frame}:
+						case <-capCtx.Done():
+							return
+						}
+					}
+				}
+				if rerr != nil {
+					select {
+					case readCh <- audioRead{err: rerr}:
+					case <-capCtx.Done():
+					}
+					return
+				}
+			}
+		}()
+		cleanup := func() {
+			capCancel()
+			_ = pipe.Close()
+			doStop()
+			<-readerDone
+		}
+		idle := time.NewTimer(captureIdleTimeout)
+		restart := false
+		for !restart {
+			select {
+			case <-ctx.Done():
+				idle.Stop()
+				cleanup()
+				return
+			case <-idle.C:
+				logMsg("warning: audio capture stalled; restarting")
+				cleanup()
+				restart = true
+			case rr := <-readCh:
+				if rr.err != nil {
+					idle.Stop()
+					cleanup()
+					if ctx.Err() != nil {
+						return
+					}
+					logMsg("warning: audio capture ended: %v (retrying)", rr.err)
+					restart = true
+				} else if len(rr.data) > 0 {
+					if !idle.Stop() {
+						select {
+						case <-idle.C:
+						default:
+						}
+					}
+					idle.Reset(captureIdleTimeout)
+					h.publish(rr.data)
+				}
+			}
+		}
+		h.mu.Lock()
+		if h.ring != nil {
+			h.ring.Reset()
+		}
+		h.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if !sleepContext(ctx, retry) {
+			return
+		}
+	}
+}
+
 type glossaryCache struct {
 	path    string
 	modTime time.Time
-	rules   []glossaryRule
+	set     *glossarySet
 }
 
-func (g *glossaryCache) get() []glossaryRule {
+func (g *glossaryCache) refresh() *glossarySet {
 	if g.path == "" {
 		return nil
 	}
 	info, err := os.Stat(g.path)
 	if err != nil {
-		return g.rules
+		return g.set
 	}
-	if !info.ModTime().Equal(g.modTime) {
-		g.rules = loadGlossary(g.path)
+	if g.set == nil || !info.ModTime().Equal(g.modTime) {
+		g.set = loadGlossarySet(g.path)
 		g.modTime = info.ModTime()
-		logMsg("Glossary reloaded (%d rules).", len(g.rules))
+		count := 0
+		if g.set != nil {
+			count = len(g.set.global)
+			for _, p := range g.set.profiles {
+				count += len(p.Rules)
+			}
+		}
+		logMsg("Glossary reloaded (%d rules).", count)
 	}
-	return g.rules
+	return g.set
+}
+
+func (g *glossaryCache) get() []glossaryRule {
+	set := g.refresh()
+	if set == nil {
+		return nil
+	}
+	return set.globalRules()
+}
+
+func (g *glossaryCache) getSet() *glossarySet {
+	return g.refresh()
 }
 
 func pcmToFloat32Into(pcm []byte, dst []float32) []float32 {
@@ -397,6 +1009,32 @@ func typeDiff(prev, curr string) string {
 	}
 	if delta != "" {
 		typeText(delta)
+	}
+	return curr
+}
+
+func typeFormattedText(text string, shiftEnter bool) {
+	if text == "" {
+		return
+	}
+	parts := strings.Split(text, "\n")
+	for i, part := range parts {
+		if i > 0 {
+			sendNewline(shiftEnter)
+		}
+		if part != "" {
+			typeText(part)
+		}
+	}
+}
+
+func typeDiffWithNewlines(prev, curr string, shiftEnter bool) string {
+	backspaces, delta := computeDiff(prev, curr)
+	if backspaces > 0 {
+		sendBackspaces(backspaces)
+	}
+	if delta != "" {
+		typeFormattedText(delta, shiftEnter)
 	}
 	return curr
 }
@@ -485,6 +1123,26 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 	}()
 }
 
+type utteranceOptions struct {
+	shiftEnter        bool
+	dedupStutter      bool
+	windowKey         string
+	startTime         time.Time
+	spacingEligible   bool
+	prevWindowKey     string
+	prevEndTime       time.Time
+	prevInsertedRunes int
+}
+
+type utteranceResult struct {
+	logicalText       string
+	insertedText      string
+	windowKey         string
+	scratched         bool
+	scratchedPrevious bool
+	standaloneScratch bool
+}
+
 type utteranceSession struct {
 	rec        *sherpa.OnlineRecognizer
 	punc       *sherpa.OnlinePunctuation
@@ -494,15 +1152,31 @@ type utteranceSession struct {
 	proc       PostProcessor
 	datasetDir string
 	chunkBytes int
-	audioPipe  io.ReadCloser
-	stopAudio  func()
-	stopCh     chan struct{}
+	preroll    []byte
+	audioCh    <-chan []byte
+	detach     func()
 	doneCh     chan struct{}
 	pcmBuf     bytes.Buffer
+	pending    []byte
+	samples    []float32
 	latestText string
 	typedText  string
 	typeCh     chan string
 	typeDone   chan struct{}
+
+	shiftEnter        bool
+	dedup             bool
+	windowKey         string
+	startTime         time.Time
+	spacingEligible   bool
+	prefixApplied     bool
+	prevWindowKey     string
+	prevEndTime       time.Time
+	prevInsertedRunes int
+	peak              int
+	mutedAlerted      bool
+	scratchAtEnd      bool
+	scratchStandalone bool
 }
 
 func startUtterance(
@@ -511,27 +1185,45 @@ func startUtterance(
 	vad *sherpa.VoiceActivityDetector,
 	rules []glossaryRule,
 	proc PostProcessor,
-	audioSource string,
+	hub *audioHub,
 	datasetDir string,
 	chunkBytes int,
+	opts utteranceOptions,
 ) (*utteranceSession, error) {
-	audioPipe, stopAudio, err := startAudioCapture(audioSource)
-	if err != nil {
-		return nil, err
+	var preroll []byte
+	var audioCh <-chan []byte
+	detach := func() {}
+	if hub != nil {
+		preroll, audioCh, detach = hub.begin()
+	} else {
+		ch := make(chan []byte)
+		close(ch)
+		audioCh = ch
+	}
+	if opts.startTime.IsZero() {
+		opts.startTime = time.Now()
 	}
 	s := &utteranceSession{
-		rec:        rec,
-		punc:       punc,
-		vad:        newVadGate(vad),
-		stream:     sherpa.NewOnlineStream(rec),
-		rules:      rules,
-		proc:       proc,
-		datasetDir: datasetDir,
-		chunkBytes: chunkBytes,
-		audioPipe:  audioPipe,
-		stopAudio:  stopAudio,
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		rec:               rec,
+		punc:              punc,
+		vad:               newVadGate(vad),
+		stream:            sherpa.NewOnlineStream(rec),
+		rules:             rules,
+		proc:              proc,
+		datasetDir:        datasetDir,
+		chunkBytes:        chunkBytes,
+		preroll:           preroll,
+		audioCh:           audioCh,
+		detach:            detach,
+		doneCh:            make(chan struct{}),
+		shiftEnter:        opts.shiftEnter,
+		dedup:             opts.dedupStutter,
+		windowKey:         opts.windowKey,
+		startTime:         opts.startTime,
+		spacingEligible:   opts.spacingEligible,
+		prevWindowKey:     opts.prevWindowKey,
+		prevEndTime:       opts.prevEndTime,
+		prevInsertedRunes: opts.prevInsertedRunes,
 	}
 	if !proc.Enabled() {
 		s.typeCh = make(chan string, 1)
@@ -545,7 +1237,7 @@ func startUtterance(
 func (s *utteranceSession) typeLoop() {
 	defer close(s.typeDone)
 	for curr := range s.typeCh {
-		s.typedText = typeDiff(s.typedText, curr)
+		s.typedText = typeDiffWithNewlines(s.typedText, curr, s.shiftEnter)
 	}
 }
 
@@ -567,68 +1259,128 @@ func (s *utteranceSession) enqueueLiveType(curr string) {
 	}
 }
 
+func (s *utteranceSession) transformTranscript(raw string) (string, bool) {
+	t := applyGlossary(raw, s.rules)
+	if s.dedup && t != "" {
+		t = dedupStutter(t)
+	}
+	scratch := hasTrailingScratchThat(t)
+	if scratch {
+		t = stripTrailingScratchThat(t)
+	}
+	return t, scratch
+}
+
+func (s *utteranceSession) applyPrefix(text string) string {
+	if text == "" || !s.spacingEligible {
+		return text
+	}
+	if s.prefixApplied {
+		if r, _ := utf8.DecodeRuneInString(text); unicode.IsSpace(r) {
+			return text
+		}
+		return " " + text
+	}
+	if !textNeedsLeadingSpace(text) {
+		return text
+	}
+	s.prefixApplied = true
+	return " " + text
+}
+
 func (s *utteranceSession) decode(liveType bool) {
 	for s.rec.IsReady(s.stream) {
 		s.rec.Decode(s.stream)
 	}
 	res := s.rec.GetResult(s.stream)
-	curr := applyGlossary(res.Text, s.rules)
-	if !utf8.ValidString(curr) {
+	raw := res.Text
+	if !utf8.ValidString(raw) {
 		return
 	}
-	s.latestText = curr
+	clean, scratch := s.transformTranscript(raw)
+	s.scratchAtEnd = scratch
+	s.scratchStandalone = scratch && clean == ""
 	if liveType {
-		s.enqueueLiveType(curr)
+		disp := expandSpokenMacros(clean)
+		disp = s.applyPrefix(disp)
+		s.latestText = disp
+		s.enqueueLiveType(disp)
+	} else {
+		s.latestText = clean
+	}
+}
+
+func (s *utteranceSession) maybeAlertMuted() {
+	if s.mutedAlerted || !isMutedMic(s.peak, time.Since(s.startTime)) {
+		return
+	}
+	s.mutedAlerted = true
+	alertMutedMic()
+}
+
+func (s *utteranceSession) feedChunk(pcm []byte, liveType bool) {
+	usable := len(pcm) - len(pcm)%2
+	if usable <= 0 {
+		return
+	}
+	s.samples = pcmToFloat32Into(pcm[:usable], s.samples)
+	if s.vad.feed(s.samples, func(chunk []float32) {
+		s.stream.AcceptWaveform(sampleRate, chunk)
+	}) {
+		s.decode(liveType)
+	}
+}
+
+func (s *utteranceSession) ingestPCM(pcm []byte, liveType bool) {
+	usable := len(pcm) - len(pcm)%2
+	if usable <= 0 {
+		return
+	}
+	pcm = pcm[:usable]
+	if s.pcmBuf.Len() < maxDatasetBytes {
+		rem := maxDatasetBytes - s.pcmBuf.Len()
+		if usable <= rem {
+			s.pcmBuf.Write(pcm)
+		} else {
+			s.pcmBuf.Write(pcm[:rem])
+		}
+	}
+	s.peak = updatePeakAbs(s.peak, pcm)
+	s.maybeAlertMuted()
+	s.pending = append(s.pending, pcm...)
+	for len(s.pending) >= s.chunkBytes {
+		chunk := s.pending[:s.chunkBytes]
+		s.feedChunk(chunk, liveType)
+		copy(s.pending, s.pending[s.chunkBytes:])
+		s.pending = s.pending[:len(s.pending)-s.chunkBytes]
 	}
 }
 
 func (s *utteranceSession) run() {
 	defer close(s.doneCh)
 	liveType := !s.proc.Enabled()
-	buf := make([]byte, s.chunkBytes)
-	samples := make([]float32, s.chunkBytes/2)
-	for {
-		select {
-		case <-s.stopCh:
-			return
-		default:
+	if len(s.preroll) > 0 {
+		s.ingestPCM(s.preroll, liveType)
+		s.preroll = nil
+	}
+	for frame := range s.audioCh {
+		s.ingestPCM(frame, liveType)
+	}
+	if len(s.pending) > 0 {
+		usable := len(s.pending) - len(s.pending)%2
+		if usable > 0 {
+			s.feedChunk(s.pending[:usable], liveType)
 		}
-		n, err := io.ReadFull(s.audioPipe, buf)
-		if n > 0 {
-			usable := n - (n % 2)
-			if usable > 0 {
-				if s.pcmBuf.Len() < maxDatasetBytes {
-					rem := maxDatasetBytes - s.pcmBuf.Len()
-					if usable <= rem {
-						s.pcmBuf.Write(buf[:usable])
-					} else {
-						s.pcmBuf.Write(buf[:rem])
-					}
-				}
-				samples = pcmToFloat32Into(buf[:usable], samples)
-				if s.vad.feed(samples, func(chunk []float32) {
-					s.stream.AcceptWaveform(sampleRate, chunk)
-				}) {
-					s.decode(liveType)
-				}
-			}
-		}
-		if err != nil {
-			return
-		}
+		s.pending = s.pending[:0]
 	}
 }
 
-func (s *utteranceSession) finish() {
-	close(s.stopCh)
-	// Close audioPipe before stopAudio so any blocked pipe writer unblocks immediately.
-	if s.audioPipe != nil {
-		_ = s.audioPipe.Close()
-	}
-	if s.stopAudio != nil {
-		s.stopAudio()
+func (s *utteranceSession) finish() utteranceResult {
+	if s.detach != nil {
+		s.detach()
 	}
 	<-s.doneCh
+	s.maybeAlertMuted()
 
 	s.stream.AcceptWaveform(sampleRate, make([]float32, sampleRate*6/5))
 	s.stream.InputFinished()
@@ -640,25 +1392,66 @@ func (s *utteranceSession) finish() {
 		<-s.typeDone
 	}
 
-	finalText := s.latestText
-	if s.proc.Enabled() && strings.TrimSpace(finalText) != "" {
-		polished, err := s.proc.Process(context.Background(), finalText)
-		if err != nil {
-			logMsg("warning: llm post-process failed (using raw): %v", err)
-		} else {
-			finalText = polished
+	res := utteranceResult{
+		windowKey:         s.windowKey,
+		standaloneScratch: s.scratchStandalone,
+	}
+	if s.scratchAtEnd {
+		if n := utf8.RuneCountInString(s.typedText); n > 0 {
+			sendBackspaces(n)
+			s.typedText = ""
 		}
-		typeText(finalText + " ")
-	} else if strings.TrimSpace(s.typedText) != "" {
-		endP := trailingPunct(s.typedText, s.punc)
-		if endP != "" {
-			finalText = strings.TrimRight(finalText, " ") + endP
+		if s.scratchStandalone && shouldScratchPrevious(s.startTime, s.prevEndTime, s.prevWindowKey, s.windowKey) && s.prevInsertedRunes > 0 {
+			sendBackspaces(s.prevInsertedRunes)
+			res.scratchedPrevious = true
 		}
-		typeText(endP + " ")
+		res.scratched = true
+		return res
+	}
+
+	var logicalText, insertedText string
+	if s.proc.Enabled() {
+		base := strings.TrimSpace(s.latestText)
+		if base != "" {
+			polished, err := s.proc.Process(context.Background(), base)
+			if err != nil {
+				logMsg("warning: llm post-process failed (using raw): %v", err)
+			} else {
+				base = polished
+			}
+		}
+		text := expandSpokenMacros(base)
+		text = s.applyPrefix(text)
+		if text != "" {
+			typeFormattedText(text, s.shiftEnter)
+		}
+		insertedText = text
+		logicalText = insertedText
+		if s.prefixApplied && strings.HasPrefix(logicalText, " ") {
+			logicalText = logicalText[1:]
+		}
+	} else {
+		display := s.latestText
+		if strings.TrimSpace(s.typedText) != "" || strings.TrimSpace(display) != "" {
+			if !endsWithWhitespace(display) {
+				if endP := trailingPunct(s.typedText, s.punc); endP != "" {
+					display = strings.TrimRight(display, " ") + endP
+					typeText(endP)
+				}
+			}
+		}
+		insertedText = display
+		logicalText = insertedText
+		if s.prefixApplied && strings.HasPrefix(logicalText, " ") {
+			logicalText = logicalText[1:]
+		}
 	}
 
 	pcmCopy := append([]byte(nil), s.pcmBuf.Bytes()...)
-	writeWavAndManifestAsync(s.datasetDir, pcmCopy, finalText)
+	writeWavAndManifestAsync(s.datasetDir, pcmCopy, logicalText)
+	res.logicalText = logicalText
+	res.insertedText = insertedText
+	return res
 }
 
 func runTestWav(rec *sherpa.OnlineRecognizer, punc *sherpa.OnlinePunctuation, vad *sherpa.VoiceActivityDetector, rules []glossaryRule, proc PostProcessor, wavPath string) int {
@@ -692,6 +1485,9 @@ func main() {
 	threadsFlag := flag.Int("threads", 4, "ONNX Runtime CPU threads")
 	chunkMs := flag.Int("chunk-ms", defaultChunkMs, "Audio read chunk size in ms")
 	blankPenalty := flag.Float64("blank-penalty", 0.0, "Transducer blank token penalty (positive reduces dropped words on fast speech)")
+	prerollMs := flag.Int("preroll-ms", defaultPrerollMs, "Pre-roll ring buffer in ms prepended on key press (0 disables)")
+	dedupStutterFlag := flag.Bool("dedup-stutter", true, "Collapse consecutive repeated words and short stutters")
+	tapToggleFlag := flag.Bool("tap-toggle", false, "Enable hybrid short-tap (<280ms) toggle vs hold push-to-talk")
 
 	llmURL := flag.String("llm-url", envOr("APE_PTT_LLM_URL", ""), "OpenAI-compatible base or /chat/completions URL (empty = live typing)")
 	llmModel := flag.String("llm-model", envOr("APE_PTT_LLM_MODEL", ""), "Model name for the LLM endpoint")
@@ -701,6 +1497,9 @@ func main() {
 
 	if *chunkMs < 40 {
 		*chunkMs = 40
+	}
+	if *prerollMs < 0 {
+		*prerollMs = 0
 	}
 	chunkBytes := ((sampleRate * (*chunkMs) / 1000) * 2) &^ 1
 
@@ -775,30 +1574,109 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	frameBytes := sampleRate * audioFrameMs / 1000 * 2
+	hub := startAudioHub(ctx, *audioSourceFlag, *prerollMs, frameBytes)
+
 	events := make(chan keyEvent, 16)
 	cleanup := startInputWatcher(ctx, *keyCodeFlag, events)
 	defer cleanup()
 
+	type dictationState struct {
+		lastEndTime             time.Time
+		lastWindowKey           string
+		lastEndedWithWhitespace bool
+		lastInsertedRunes       int
+	}
 	var active *utteranceSession
+	var state dictationState
+	var pressedAt time.Time
+	handsFree := false
+
+	finishActive := func() {
+		if active == nil {
+			return
+		}
+		res := active.finish()
+		active = nil
+		handsFree = false
+		now := time.Now()
+		switch {
+		case res.scratchedPrevious:
+			state = dictationState{
+				lastEndTime:             now,
+				lastWindowKey:           res.windowKey,
+				lastEndedWithWhitespace: true,
+			}
+		case res.scratched:
+			// Current utterance was removed; leave the previous spacing state intact.
+		case res.insertedText != "":
+			state.lastEndTime = now
+			state.lastWindowKey = res.windowKey
+			state.lastEndedWithWhitespace = endsWithWhitespace(res.insertedText)
+			state.lastInsertedRunes = utf8.RuneCountInString(res.insertedText)
+		}
+	}
+
+	startActive := func(pressTime time.Time) {
+		app, title := getActiveWindow()
+		wk := windowKey(app, title)
+		var utRules []glossaryRule
+		shiftEnter := false
+		if set := glossary.getSet(); set != nil {
+			utRules = set.rulesFor(app, title)
+			shiftEnter = set.newlineModeFor(app, title) == "shift_enter"
+		}
+		opts := utteranceOptions{
+			shiftEnter:        shiftEnter,
+			dedupStutter:      *dedupStutterFlag,
+			windowKey:         wk,
+			startTime:         pressTime,
+			spacingEligible:   withinSpacingWindow(pressTime, state.lastEndTime, state.lastWindowKey, wk, state.lastEndedWithWhitespace),
+			prevWindowKey:     state.lastWindowKey,
+			prevEndTime:       state.lastEndTime,
+			prevInsertedRunes: state.lastInsertedRunes,
+		}
+		sess, err := startUtterance(rec, punc, vad, utRules, proc, hub, *datasetFlag, chunkBytes, opts)
+		if err != nil {
+			logMsg("failed to start utterance: %v", err)
+			return
+		}
+		active = sess
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			if active != nil {
-				active.finish()
+				finishActive()
 			}
+			hub.stop()
 			logMsg("Stopped.")
 			return
 		case ev := <-events:
-			if ev.pressed && active == nil {
-				sess, err := startUtterance(rec, punc, vad, rulesOrRefresh(glossary), proc, *audioSourceFlag, *datasetFlag, chunkBytes)
-				if err != nil {
-					logMsg("failed to start capture: %v", err)
-					continue
+			if ev.pressed {
+				if active == nil {
+					pressedAt = time.Now()
+					startActive(pressedAt)
+					handsFree = false
+				} else if *tapToggleFlag && handsFree {
+					pressedAt = time.Now()
 				}
-				active = sess
-			} else if !ev.pressed && active != nil {
-				active.finish()
-				active = nil
+			} else if active != nil {
+				held := time.Duration(0)
+				if !pressedAt.IsZero() {
+					held = time.Since(pressedAt)
+				}
+				if *tapToggleFlag && !pressedAt.IsZero() && isShortTap(held) {
+					if handsFree {
+						finishActive()
+					} else {
+						handsFree = true
+					}
+				} else {
+					finishActive()
+				}
+				pressedAt = time.Time{}
 			}
 		}
 	}

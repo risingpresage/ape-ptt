@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -66,6 +67,48 @@ func sendBackspaces(count int) {
 	if err := exec.Command("ydotool", args...).Run(); err != nil {
 		logMsg("warning: ydotool key failed: %v", err)
 	}
+}
+
+func sendNewline(shiftEnter bool) {
+	args := []string{"key", "-d", "2"}
+	if shiftEnter {
+		args = append(args, "42:1", "28:1", "28:0", "42:0")
+	} else {
+		args = append(args, "28:1", "28:0")
+	}
+	if err := exec.Command("ydotool", args...).Run(); err != nil {
+		logMsg("warning: ydotool key failed: %v", err)
+	}
+}
+
+type hyprActiveWindow struct {
+	Class string `json:"class"`
+	Title string `json:"title"`
+}
+
+func getActiveWindow() (string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hyprctl", "activewindow", "-j")
+	cmd.WaitDelay = 5 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil {
+		return "", ""
+	}
+	var w hyprActiveWindow
+	if err := json.Unmarshal(out, &w); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(w.Class), strings.TrimSpace(w.Title)
+}
+
+func alertMutedMic() {
+	logMsg("warning: mic appears muted (no audio detected)")
+	go func() {
+		if err := exec.Command("notify-send", "-u", "normal", "ape-ptt", "Mic appears muted (no audio detected)").Run(); err != nil {
+			logMsg("warning: notify-send failed: %v", err)
+		}
+	}()
 }
 
 func startAudioCapture(audioSource string) (io.ReadCloser, func(), error) {

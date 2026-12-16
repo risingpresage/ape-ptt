@@ -24,14 +24,18 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
 1. **Native OS input watcher:**
    - **Linux:** USB-hotplug `evdev` watcher scanning `/dev/input/event*` for `KEY_F13` (`183`) and auto-reattaching after unplug/replug.
    - **Windows:** Win32 `GetAsyncKeyState` listener (`VK_F13` / `124` by default).
-2. **On-demand audio capture:**
-   - **Linux:** Spawns `parec` against `--audio-source` (e.g. `easyeffects_source` or `default`) only while the key is held.
-   - **Windows:** Native `winmm.dll` `waveIn*` 16 kHz mono capture (zero external tools required).
+2. **Continuous audio capture with pre-roll ring buffer:**
+   - **Linux:** Long-running `parec` against `--audio-source` (e.g. `easyeffects_source` or `default`) with automatic restart after device hotplug/failure.
+   - **Windows:** Native `winmm.dll` `waveIn*` 16 kHz mono capture (zero external tools required), also supervised and restarted if the device stalls.
+   - Keeps a lightweight ring buffer of the last `--preroll-ms` (default `250`, `0` disables) prepended to the recognizer stream and saved WAV on key press so first syllables are not clipped.
 3. **Local streaming ASR:** Feeds 16 kHz mono PCM into `sherpa-onnx`'s cache-aware FastConformer-RNNT transducer.
-4. **Hot-reloaded glossary:** Applies case-insensitive word-boundary replacements from `glossary.json` (checked via `stat` mtime on key press — edit without restarting).
-5. **Keystroke injection:**
+4. **Hot-reloaded context profiles:** Applies case-insensitive word-boundary replacements from `glossary.json` (checked via `stat` mtime on key press — edit without restarting). Flat maps and structured `global` + `profiles` are both supported; active-window profiles match against `app + title` with a 30ms-capped lookup and can override rules and set `newline_mode`.
+5. **Keystroke injection & voice formatting:**
    - **Linux:** `ydotool` (`ydotoold`) for Wayland, XWayland, and Electron compatibility.
    - **Windows:** Win32 `SendInput` Unicode injection (`KEYEVENTF_UNICODE`).
+   - Spoken `new line` / `new paragraph` emit real Return keys (`Shift+Enter` in profiles with `newline_mode: "shift_enter"`, e.g. Discord/Slack); `scratch that` backspaces the utterance (or the previous utterance if spoken standalone within 5s in the same window).
+   - Smart inter-utterance spacing inserts a leading space when consecutive utterances in the same window within 30s would otherwise concatenate.
+   - Local stutter deduplication (`--dedup-stutter`, default `true`), muted-mic alert after >1.5s of near-silence, and opt-in hybrid tap-toggle (`--tap-toggle`, default `false`).
 6. **Optional LLM seam (`PostProcessor`):**
    - `--llm-url` unset (default): types live as you speak with zero external calls.
    - `--llm-url` set: decodes silently while held, sends the final transcript once on release to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API), and types the result in one shot. Falls back to raw text on any error or timeout.
@@ -39,8 +43,39 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
 
 ## Local-first, with an optional LLM seam
 
-- By default (`--llm-url` unset), `ape-ptt` runs 100% locally with append-only live typing and hot-reloaded `glossary.json` rules for domain jargon and names.
-- When you want contextual rewriting (for example, `sass` vs `SaaS`) or formatted paragraphs, set `--llm-url` to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API) with automatic raw-text fallback.
+- By default (`--llm-url` unset), `ape-ptt` runs 100% locally with append-only live typing, active-window glossary profiles, spoken formatting macros, and hot-reloaded `glossary.json` rules for domain jargon and names.
+- When you want contextual rewriting, set `--llm-url` to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama/`llama-server`/vLLM or remote API) with automatic raw-text fallback.
+
+### Glossary profiles
+
+`glossary.json` stays backward-compatible with a flat `{"from": "to"}` map. Structured format:
+
+```json
+{
+  "global": { "open code": "opencode", "cpu": "CPU" },
+  "profiles": [
+    {
+      "match": "(kitty|vscode|jetbrains|terminal)",
+      "newline_mode": "enter",
+      "rules": { "sass": "SaaS" }
+    },
+    {
+      "match": "discord|slack",
+      "newline_mode": "shift_enter",
+      "rules": { "brb": "be right back" }
+    }
+  ]
+}
+```
+
+Profile `match` is a case-insensitive regex tested against `app + " " + title`. Matching profiles are merged over `global` (profile keys win conflicts) and applied longest-first deterministically per utterance.
+
+### Flags
+
+- `--preroll-ms` (default `250`): pre-roll ring buffer size in ms; `0` disables.
+- `--dedup-stutter` (default `true`): collapse consecutive repeated words and 2-3 word stutters.
+- `--tap-toggle` (default `false`): hybrid short-tap (<280ms) hands-free toggle vs. hold push-to-talk.
+- `--audio-source`, `--glossary`, `--dataset-dir`, `--key-code`, `--chunk-ms`, `--blank-penalty`, `--model-dir`, `--punct-dir`, `--vad-model`, `--llm-url`, `--llm-model`, `--llm-prompt`, `--llm-timeout`: existing options unchanged.
 
 ## Quick start
 
