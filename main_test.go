@@ -142,3 +142,36 @@ func TestLoadGlossaryDeterministicOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractTrailingPunct(t *testing.T) {
+	cases := []struct {
+		orig string
+		punc string
+		want string
+	}{
+		{"", "", ""},
+		{"Already done.", "Already done.", ""},
+		{"Already a question?", "Already a question?", ""},
+		{"This needs a disclaimer", "This needs a disclaimer.", "."},
+		{"What do we do", "What do we do?", "?"},
+		{"Holy shit", "Holy shit!", "!"},
+		{"No punct added", "No punct added", ""},
+	}
+	for _, tc := range cases {
+		if got := extractTrailingPunct(tc.orig, tc.punc); got != tc.want {
+			t.Errorf("extractTrailingPunct(%q, %q) = %q, want %q", tc.orig, tc.punc, got, tc.want)
+		}
+	}
+}
+
+func TestTrailingPunctFallback(t *testing.T) {
+	if got := trailingPunct("This needs a disclaimer", nil); got != "." {
+		t.Fatalf("statement fallback = %q, want '.'", got)
+	}
+	if got := trailingPunct("I meant the main domain. What do we do", nil); got != "?" {
+		t.Fatalf("question fallback = %q, want '?'", got)
+	}
+	if got := trailingPunct("Already done.", nil); got != "" {
+		t.Fatalf("already punctuated = %q, want ''", got)
+	}
+}

@@ -27,6 +27,7 @@ const (
 	defaultChunkMs   = 560
 	maxDatasetBytes  = sampleRate * 2 * 300 // 5 minutes max per clip (9.6 MB)
 	defaultModelName = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
+	defaultPunctName = "sherpa-onnx-online-punct-en-2024-08-06"
 )
 
 type glossaryRule struct {
@@ -63,6 +64,18 @@ func defaultModelDir() string {
 		return local
 	}
 	return filepath.Join(defaultModelBaseDir(), defaultModelName)
+}
+
+func defaultPunctDir() string {
+	for _, candidate := range []string{
+		filepath.Join("models", defaultPunctName),
+		filepath.Join(defaultModelBaseDir(), defaultPunctName),
+	} {
+		if _, err := os.Stat(filepath.Join(candidate, "model.int8.onnx")); err == nil {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func defaultGlossaryPath() string {
@@ -104,6 +117,88 @@ func buildRecognizer(modelDir string, threads int) *sherpa.OnlineRecognizer {
 		os.Exit(1)
 	}
 	return rec
+}
+
+func buildPunctuator(punctDir string) *sherpa.OnlinePunctuation {
+	if strings.TrimSpace(punctDir) == "" {
+		return nil
+	}
+	modelPath := filepath.Join(punctDir, "model.int8.onnx")
+	vocabPath := filepath.Join(punctDir, "bpe.vocab")
+	if _, err := os.Stat(modelPath); err != nil {
+		return nil
+	}
+	cfg := sherpa.OnlinePunctuationConfig{
+		Model: sherpa.OnlinePunctuationModelConfig{
+			CnnBilstm:  modelPath,
+			BpeVocab:   vocabPath,
+			NumThreads: 2,
+			Provider:   "cpu",
+		},
+	}
+	punc := sherpa.NewOnlinePunctuation(&cfg)
+	if punc == nil {
+		logMsg("warning: failed to initialize OnlinePunctuation at %s", punctDir)
+	}
+	return punc
+}
+
+func extractTrailingPunct(original, punctuated string) string {
+	orig := strings.TrimSpace(original)
+	if orig == "" {
+		return ""
+	}
+	switch orig[len(orig)-1] {
+	case '.', '?', '!', ':', ';', ',':
+		return ""
+	}
+	p := strings.TrimSpace(punctuated)
+	if p == "" {
+		return ""
+	}
+	switch p[len(p)-1] {
+	case '.', '?', '!':
+		return string(p[len(p)-1])
+	default:
+		return ""
+	}
+}
+
+func trailingPunct(raw string, punc *sherpa.OnlinePunctuation) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch trimmed[len(trimmed)-1] {
+	case '.', '?', '!', ':', ';', ',':
+		return ""
+	}
+	if punc != nil {
+		// OnlinePunctuation withholds punctuation on the final token until a next word arrives.
+		out := strings.TrimSpace(punc.AddPunct(trimmed + " Okay"))
+		if idx := strings.LastIndex(strings.ToLower(out), " okay"); idx > 0 {
+			before := strings.TrimSpace(out[:idx])
+			if ep := extractTrailingPunct(trimmed, before); ep != "" {
+				return ep
+			}
+		}
+		if ep := extractTrailingPunct(trimmed, punc.AddPunct(trimmed)); ep != "" {
+			return ep
+		}
+	}
+	// Deterministic fallback for statements vs questions when punctuator is absent or undecided.
+	lastSent := trimmed
+	if idx := strings.LastIndexAny(trimmed, ".?!"); idx >= 0 && idx+1 < len(trimmed) {
+		lastSent = strings.TrimSpace(trimmed[idx+1:])
+	}
+	fields := strings.Fields(strings.ToLower(lastSent))
+	if len(fields) > 0 {
+		switch fields[0] {
+		case "who", "what", "when", "where", "why", "how", "is", "are", "was", "were", "do", "does", "did", "can", "could", "would", "should", "will":
+			return "?"
+		}
+	}
+	return "."
 }
 
 func compileGlossaryRule(pattern, replacement string) glossaryRule {
@@ -306,6 +401,7 @@ func writeWavAndManifestAsync(datasetDir string, pcm []byte, text string) {
 
 type utteranceSession struct {
 	rec        *sherpa.OnlineRecognizer
+	punc       *sherpa.OnlinePunctuation
 	stream     *sherpa.OnlineStream
 	rules      []glossaryRule
 	proc       PostProcessor
@@ -324,6 +420,7 @@ type utteranceSession struct {
 
 func startUtterance(
 	rec *sherpa.OnlineRecognizer,
+	punc *sherpa.OnlinePunctuation,
 	rules []glossaryRule,
 	proc PostProcessor,
 	audioSource string,
@@ -336,6 +433,7 @@ func startUtterance(
 	}
 	s := &utteranceSession{
 		rec:        rec,
+		punc:       punc,
 		stream:     sherpa.NewOnlineStream(rec),
 		rules:      rules,
 		proc:       proc,
@@ -440,7 +538,7 @@ func (s *utteranceSession) finish() {
 	}
 	<-s.doneCh
 
-	s.stream.AcceptWaveform(sampleRate, make([]float32, sampleRate/2))
+	s.stream.AcceptWaveform(sampleRate, make([]float32, sampleRate*6/5))
 	s.stream.InputFinished()
 	s.decode(!s.proc.Enabled())
 	sherpa.DeleteOnlineStream(s.stream)
@@ -460,14 +558,18 @@ func (s *utteranceSession) finish() {
 		}
 		typeText(finalText + " ")
 	} else if strings.TrimSpace(s.typedText) != "" {
-		typeText(" ")
+		endP := trailingPunct(s.typedText, s.punc)
+		if endP != "" {
+			finalText = strings.TrimRight(finalText, " ") + endP
+		}
+		typeText(endP + " ")
 	}
 
 	pcmCopy := append([]byte(nil), s.pcmBuf.Bytes()...)
 	writeWavAndManifestAsync(s.datasetDir, pcmCopy, finalText)
 }
 
-func runTestWav(rec *sherpa.OnlineRecognizer, rules []glossaryRule, proc PostProcessor, wavPath string) int {
+func runTestWav(rec *sherpa.OnlineRecognizer, punc *sherpa.OnlinePunctuation, rules []glossaryRule, proc PostProcessor, wavPath string) int {
 	data, err := os.ReadFile(wavPath)
 	if err != nil || len(data) < 44 {
 		fmt.Fprintf(os.Stderr, "failed to read wav %s: %v\n", wavPath, err)
@@ -496,7 +598,7 @@ func runTestWav(rec *sherpa.OnlineRecognizer, rules []glossaryRule, proc PostPro
 
 	t0 := time.Now()
 	stream.AcceptWaveform(sr, samples)
-	stream.AcceptWaveform(sr, make([]float32, sr/2))
+	stream.AcceptWaveform(sr, make([]float32, sr*6/5))
 	stream.InputFinished()
 	for rec.IsReady(stream) {
 		rec.Decode(stream)
@@ -510,6 +612,8 @@ func runTestWav(rec *sherpa.OnlineRecognizer, rules []glossaryRule, proc PostPro
 		} else {
 			logMsg("warning: llm post-process failed: %v", err)
 		}
+	} else if endP := trailingPunct(text, punc); endP != "" {
+		text = strings.TrimRight(text, " ") + endP
 	}
 	fmt.Printf("text: %s\naudio=%.2fs elapsed=%.3fs rtf=%.3f\n", text, dur, elapsed, elapsed/dur)
 	return 0
@@ -526,6 +630,7 @@ func main() {
 	testWav := flag.String("test", "", "Transcribe a WAV file and exit")
 	testLLM := flag.String("test-llm", "", "Send text to the configured LLM endpoint and exit")
 	modelDirFlag := flag.String("model-dir", defaultModelDir(), "Path to sherpa-onnx model directory")
+	punctDirFlag := flag.String("punct-dir", envOr("APE_PTT_PUNCT_DIR", defaultPunctDir()), "Path to sherpa-onnx online punctuation directory for end-of-utterance punctuation (empty to disable)")
 	audioSourceFlag := flag.String("audio-source", envOr("APE_PTT_AUDIO_SOURCE", "default"), "Audio input source name (Linux PipeWire/PulseAudio; 'default' on Windows)")
 	glossaryFlag := flag.String("glossary", envOr("APE_PTT_GLOSSARY", defaultGlossaryPath()), "Path to glossary JSON (empty to disable)")
 	datasetFlag := flag.String("dataset-dir", envOr("APE_PTT_DATASET_DIR", defaultDatasetDir()), "Directory for WAV + manifest.jsonl capture (empty to disable)")
@@ -566,17 +671,29 @@ func main() {
 
 	rec := buildRecognizer(*modelDirFlag, *threadsFlag)
 	defer sherpa.DeleteOnlineRecognizer(rec)
+	punctDir := *punctDirFlag
+	if punctDir == "" {
+		sibling := filepath.Join(filepath.Dir(*modelDirFlag), defaultPunctName)
+		if _, err := os.Stat(filepath.Join(sibling, "model.int8.onnx")); err == nil {
+			punctDir = sibling
+		}
+	}
+	punc := buildPunctuator(punctDir)
+	if punc != nil {
+		defer sherpa.DeleteOnlinePunctuation(punc)
+	}
 	logMsg(
-		"Model loaded in %.2fs (model=%s, chunk=%dms, glossary=%d, llm=%v).",
+		"Model loaded in %.2fs (model=%s, chunk=%dms, glossary=%d, punct=%v, llm=%v).",
 		time.Since(t0).Seconds(),
 		filepath.Base(*modelDirFlag),
 		*chunkMs,
 		len(rules),
+		punc != nil,
 		proc.Enabled(),
 	)
 
 	if *testWav != "" {
-		os.Exit(runTestWav(rec, rules, proc, *testWav))
+		os.Exit(runTestWav(rec, punc, rules, proc, *testWav))
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -597,7 +714,7 @@ func main() {
 			return
 		case ev := <-events:
 			if ev.pressed && active == nil {
-				sess, err := startUtterance(rec, rulesOrRefresh(glossary), proc, *audioSourceFlag, *datasetFlag, chunkBytes)
+				sess, err := startUtterance(rec, punc, rulesOrRefresh(glossary), proc, *audioSourceFlag, *datasetFlag, chunkBytes)
 				if err != nil {
 					logMsg("failed to start capture: %v", err)
 					continue
