@@ -469,3 +469,104 @@ func TestAudioHubPublishCopiesActiveFrame(t *testing.T) {
 		t.Fatal("timed out waiting for published frame")
 	}
 }
+
+func TestAnalyzeLiveScratch(t *testing.T) {
+	cases := []struct {
+		raw        string
+		segment    string
+		events     int
+		standalone bool
+	}{
+		{"hello world", "hello world", 0, false},
+		{"hello scratch that", "", 1, false},
+		{"hello scratch that world", "world", 1, false},
+		{"hello scratch that.", "", 1, false},
+		{"scratch that", "", 1, true},
+		{"scratch that world", "world", 1, true},
+		{"hello scratch that bar scratch that baz", "baz", 2, false},
+	}
+	for _, tc := range cases {
+		segment, events, standalone := analyzeLiveScratch(tc.raw)
+		if segment != tc.segment || events != tc.events || standalone != tc.standalone {
+			t.Errorf("analyzeLiveScratch(%q) = (%q, %d, %v), want (%q, %d, %v)",
+				tc.raw, segment, events, standalone, tc.segment, tc.events, tc.standalone)
+		}
+	}
+}
+
+func TestHandleLiveScratchResetsImmediately(t *testing.T) {
+	s := &utteranceSession{
+		dedup:             true,
+		typeCh:            make(chan liveTypeUpdate, 4),
+		windowKey:         "app|win",
+		startTime:         time.Now(),
+		spacingEligible:   true,
+		prevWindowKey:     "app|win",
+		prevEndTime:       time.Now().Add(-time.Second),
+		prevInsertedRunes: 4,
+	}
+	s.handleLiveTranscript("hello")
+	u := <-s.typeCh
+	if u.reset || u.text != " hello" {
+		t.Fatalf("first update = %+v, want normal text %q", u, " hello")
+	}
+	s.handleLiveTranscript("hello scratch that")
+	u = <-s.typeCh
+	if !u.reset || u.text != "" || u.extraBackspaces != 0 {
+		t.Fatalf("scratch update = %+v, want immediate reset to empty", u)
+	}
+	s.handleLiveTranscript("hello scratch that helper")
+	u = <-s.typeCh
+	if u.reset || u.text != " helper" {
+		t.Fatalf("post-scratch update = %+v, want normal text %q", u, " helper")
+	}
+	// A later scratch whose replacement shares the old prefix must still force a reset.
+	s.handleLiveTranscript("hello scratch that helper scratch that helper there")
+	u = <-s.typeCh
+	if !u.reset || u.text != " helper there" {
+		t.Fatalf("second scratch update = %+v, want reset with text %q", u, " helper there")
+	}
+	s.handleLiveTranscript("hello scratch that helper scratch that helper there")
+	u = <-s.typeCh
+	if u.reset || u.text != " helper there" {
+		t.Fatalf("continuation update = %+v, want normal text %q", u, " helper there")
+	}
+}
+
+func TestHandleStandaloneScratchDeletesPreviousImmediately(t *testing.T) {
+	now := time.Now()
+	s := &utteranceSession{
+		dedup:             true,
+		typeCh:            make(chan liveTypeUpdate, 4),
+		windowKey:         "app|win",
+		startTime:         now,
+		prevWindowKey:     "app|win",
+		prevEndTime:       now.Add(-time.Second),
+		prevInsertedRunes: 7,
+	}
+	s.handleLiveTranscript("scratch that")
+	u := <-s.typeCh
+	if !u.reset || u.text != "" || u.extraBackspaces != 7 {
+		t.Fatalf("standalone scratch update = %+v, want reset with 7 extra backspaces", u)
+	}
+	if !s.scratchedPreviousLive {
+		t.Fatal("expected scratchedPreviousLive to be set")
+	}
+}
+
+func TestMergeLiveUpdatesPreservesResetActions(t *testing.T) {
+	normal := liveTypeUpdate{text: "hello"}
+	reset := liveTypeUpdate{text: "", reset: true}
+	if got := mergeLiveUpdates(normal, reset); !got.reset || got.text != "" {
+		t.Fatalf("merge normal+reset = %+v", got)
+	}
+	pending := liveTypeUpdate{text: "", reset: true, extraBackspaces: 5}
+	if got := mergeLiveUpdates(pending, normal); !got.reset || got.extraBackspaces != 5 || got.text != "hello" {
+		t.Fatalf("merge reset+normal = %+v", got)
+	}
+	pending = liveTypeUpdate{text: "a", reset: true, extraBackspaces: 3}
+	next := liveTypeUpdate{text: "b", reset: true}
+	if got := mergeLiveUpdates(pending, next); !got.reset || got.extraBackspaces != 3 || got.text != "b" {
+		t.Fatalf("merge reset+reset = %+v", got)
+	}
+}

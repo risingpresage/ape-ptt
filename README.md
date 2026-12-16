@@ -33,7 +33,7 @@ Why `560ms` is ~3x faster than `160ms`: running the 600M-parameter FastConformer
 5. **Keystroke injection & voice formatting:**
    - **Linux:** `ydotool` (`ydotoold`) for Wayland, XWayland, and Electron compatibility.
    - **Windows:** Win32 `SendInput` Unicode injection (`KEYEVENTF_UNICODE`).
-   - Spoken `new line` / `new paragraph` emit real Return keys (`Shift+Enter` in profiles with `newline_mode: "shift_enter"`, e.g. Discord/Slack); `scratch that` backspaces the utterance (or the previous utterance if spoken standalone within 5s in the same window).
+   - Spoken `new line` / `new paragraph` emit real Return keys (`Shift+Enter` in profiles with `newline_mode: "shift_enter"`, e.g. Discord/Slack); `scratch that` acts immediately while F13 is still held, deleting the utterance (or the previous utterance if spoken standalone within 5s in the same window) so you can keep dictating a replacement without releasing the key.
    - Smart inter-utterance spacing inserts a leading space when consecutive utterances in the same window within 30s would otherwise concatenate.
    - Local stutter deduplication (`--dedup-stutter`, default `true`), muted-mic alert after >1.5s of near-silence, and opt-in hybrid tap-toggle (`--tap-toggle`, default `false`).
 6. **Optional LLM seam (`PostProcessor`):**

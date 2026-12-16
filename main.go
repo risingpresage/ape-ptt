@@ -541,6 +541,7 @@ func (r *pcmRingBuffer) Snapshot() []byte {
 
 var (
 	scratchThatTrailingRe = regexp.MustCompile(`(?i)\bscratch\s+that\b[[:space:][:punct:]]*$`)
+	scratchThatCommandRe  = regexp.MustCompile(`(?i)\bscratch\s+that\b[[:space:][:punct:]]*`)
 	newParagraphRe        = regexp.MustCompile(`(?i)\s*\bnew\s+paragraph\b\s*`)
 	newLineRe             = regexp.MustCompile(`(?i)\s*\bnew\s+line\b\s*`)
 	wordSpanRe            = regexp.MustCompile(`[\p{L}\p{N}']+`)
@@ -552,6 +553,20 @@ func hasTrailingScratchThat(text string) bool {
 
 func stripTrailingScratchThat(text string) string {
 	return strings.TrimSpace(scratchThatTrailingRe.ReplaceAllString(text, ""))
+}
+
+// analyzeLiveScratch splits a cumulative streaming hypothesis at the last
+// spoken "scratch that" command. Everything through that command is discarded,
+// and the returned segment is the remaining live text after it.
+func analyzeLiveScratch(raw string) (segment string, events int, firstStandalone bool) {
+	matches := scratchThatCommandRe.FindAllStringIndex(raw, -1)
+	if len(matches) == 0 {
+		return raw, 0, false
+	}
+	firstStandalone = strings.TrimSpace(raw[:matches[0][0]]) == ""
+	last := matches[len(matches)-1]
+	segment = strings.TrimSpace(raw[last[1]:])
+	return segment, len(matches), firstStandalone
 }
 
 func expandSpokenMacros(text string) string {
@@ -1229,22 +1244,24 @@ type utteranceSession struct {
 	samples    []float32
 	latestText string
 	typedText  string
-	typeCh     chan string
+	typeCh     chan liveTypeUpdate
 	typeDone   chan struct{}
 
-	shiftEnter        bool
-	dedup             bool
-	windowKey         string
-	startTime         time.Time
-	spacingEligible   bool
-	prefixApplied     bool
-	prevWindowKey     string
-	prevEndTime       time.Time
-	prevInsertedRunes int
-	peak              int
-	mutedAlerted      bool
-	scratchAtEnd      bool
-	scratchStandalone bool
+	shiftEnter            bool
+	dedup                 bool
+	windowKey             string
+	startTime             time.Time
+	spacingEligible       bool
+	prefixApplied         bool
+	prevWindowKey         string
+	prevEndTime           time.Time
+	prevInsertedRunes     int
+	peak                  int
+	mutedAlerted          bool
+	scratchAtEnd          bool
+	scratchStandalone     bool
+	scratchEventsSeen     int
+	scratchedPreviousLive bool
 
 	gate          *utteranceGate
 	gateID        uint64
@@ -1291,7 +1308,7 @@ func startUtterance(
 		wg:         opts.wg,
 	}
 	if !proc.Enabled() {
-		s.typeCh = make(chan string, 1)
+		s.typeCh = make(chan liveTypeUpdate, 1)
 		s.typeDone = make(chan struct{})
 		go s.typeLoop()
 	}
@@ -1340,6 +1357,11 @@ func (s *utteranceSession) applyState(res utteranceResult) {
 	}
 	now := s.releaseTime()
 	switch {
+	case res.insertedText != "":
+		st.lastEndTime = now
+		st.lastWindowKey = res.windowKey
+		st.lastEndedWithWhitespace = endsWithWhitespace(res.insertedText)
+		st.lastInsertedRunes = utf8.RuneCountInString(res.insertedText)
 	case res.scratchedPrevious:
 		*st = dictationState{
 			lastEndTime:             now,
@@ -1348,11 +1370,6 @@ func (s *utteranceSession) applyState(res utteranceResult) {
 		}
 	case res.scratched:
 		// Current utterance was removed; leave the previous spacing state intact.
-	case res.insertedText != "":
-		st.lastEndTime = now
-		st.lastWindowKey = res.windowKey
-		st.lastEndedWithWhitespace = endsWithWhitespace(res.insertedText)
-		st.lastInsertedRunes = utf8.RuneCountInString(res.insertedText)
 	}
 }
 
@@ -1370,41 +1387,111 @@ func (s *utteranceSession) runPipeline() {
 	s.applyState(res)
 }
 
+type liveTypeUpdate struct {
+	text            string
+	reset           bool
+	extraBackspaces int
+}
+
+func mergeLiveUpdates(pending, next liveTypeUpdate) liveTypeUpdate {
+	if pending.reset {
+		next.reset = true
+	}
+	if pending.extraBackspaces > 0 {
+		next.reset = true
+		next.extraBackspaces += pending.extraBackspaces
+	}
+	return next
+}
+
 func (s *utteranceSession) typeLoop() {
 	defer close(s.typeDone)
-	for curr := range s.typeCh {
-		s.typedText = typeDiffWithNewlines(s.typedText, curr, s.shiftEnter)
+	for update := range s.typeCh {
+		s.applyLiveUpdate(update)
 	}
 }
 
-func (s *utteranceSession) enqueueLiveType(curr string) {
+func (s *utteranceSession) applyLiveUpdate(update liveTypeUpdate) {
+	if update.reset {
+		n := utf8.RuneCountInString(s.typedText)
+		if total := n + update.extraBackspaces; total > 0 {
+			sendBackspaces(total)
+		}
+		s.typedText = ""
+		if update.text != "" {
+			typeFormattedText(update.text, s.shiftEnter)
+			s.typedText = update.text
+		}
+		return
+	}
+	if update.extraBackspaces > 0 {
+		sendBackspaces(update.extraBackspaces)
+	}
+	s.typedText = typeDiffWithNewlines(s.typedText, update.text, s.shiftEnter)
+}
+
+func (s *utteranceSession) enqueueLiveType(update liveTypeUpdate) {
 	if s.typeCh == nil {
 		return
 	}
 	// Coalesce pending snapshot so audio capture/ASR never stalls on typing.
 	for {
 		select {
-		case s.typeCh <- curr:
+		case s.typeCh <- update:
 			return
 		default:
 			select {
-			case <-s.typeCh:
+			case pending := <-s.typeCh:
+				update = mergeLiveUpdates(pending, update)
 			default:
 			}
 		}
 	}
 }
 
-func (s *utteranceSession) transformTranscript(raw string) (string, bool) {
+func (s *utteranceSession) cleanGlossary(raw string) string {
 	t := applyGlossary(raw, s.rules)
 	if s.dedup && t != "" {
 		t = dedupStutter(t)
 	}
+	return t
+}
+
+func (s *utteranceSession) transformTranscript(raw string) (string, bool) {
+	t := s.cleanGlossary(raw)
 	scratch := hasTrailingScratchThat(t)
 	if scratch {
 		t = stripTrailingScratchThat(t)
 	}
 	return t, scratch
+}
+
+func (s *utteranceSession) handleLiveTranscript(raw string) {
+	segmentRaw, events, firstStandalone := analyzeLiveScratch(raw)
+	if events < s.scratchEventsSeen {
+		// Streaming ASR revised away a command we already executed; keep the
+		// discarded prefix discarded rather than resurrecting old text.
+		return
+	}
+	reset := false
+	extraBackspaces := 0
+	if events > s.scratchEventsSeen {
+		reset = true
+		if s.scratchEventsSeen == 0 && firstStandalone && !s.scratchedPreviousLive {
+			if shouldScratchPrevious(s.startTime, s.prevEndTime, s.prevWindowKey, s.windowKey) && s.prevInsertedRunes > 0 {
+				extraBackspaces = s.prevInsertedRunes
+				s.scratchedPreviousLive = true
+				s.spacingEligible = false
+				s.prefixApplied = false
+			}
+		}
+		s.scratchEventsSeen = events
+	}
+	clean := s.cleanGlossary(segmentRaw)
+	disp := expandSpokenMacros(clean)
+	disp = s.applyPrefix(disp)
+	s.latestText = disp
+	s.enqueueLiveType(liveTypeUpdate{text: disp, reset: reset, extraBackspaces: extraBackspaces})
 }
 
 func (s *utteranceSession) applyPrefix(text string) string {
@@ -1433,17 +1520,14 @@ func (s *utteranceSession) decode(liveType bool) {
 	if !utf8.ValidString(raw) {
 		return
 	}
+	if liveType {
+		s.handleLiveTranscript(raw)
+		return
+	}
 	clean, scratch := s.transformTranscript(raw)
 	s.scratchAtEnd = scratch
 	s.scratchStandalone = scratch && clean == ""
-	if liveType {
-		disp := expandSpokenMacros(clean)
-		disp = s.applyPrefix(disp)
-		s.latestText = disp
-		s.enqueueLiveType(disp)
-	} else {
-		s.latestText = clean
-	}
+	s.latestText = clean
 }
 
 func (s *utteranceSession) maybeAlertMuted() {
@@ -1527,21 +1611,19 @@ func (s *utteranceSession) finalize() utteranceResult {
 		windowKey:         s.windowKey,
 		standaloneScratch: s.scratchStandalone,
 	}
-	if s.scratchAtEnd {
-		if n := utf8.RuneCountInString(s.typedText); n > 0 {
-			sendBackspaces(n)
-			s.typedText = ""
-		}
-		if s.scratchStandalone && shouldScratchPrevious(s.startTime, s.prevEndTime, s.prevWindowKey, s.windowKey) && s.prevInsertedRunes > 0 {
-			sendBackspaces(s.prevInsertedRunes)
-			res.scratchedPrevious = true
-		}
-		res.scratched = true
-		return res
-	}
-
-	var logicalText, insertedText string
 	if s.proc.Enabled() {
+		if s.scratchAtEnd {
+			if n := utf8.RuneCountInString(s.typedText); n > 0 {
+				sendBackspaces(n)
+				s.typedText = ""
+			}
+			if s.scratchStandalone && shouldScratchPrevious(s.startTime, s.prevEndTime, s.prevWindowKey, s.windowKey) && s.prevInsertedRunes > 0 {
+				sendBackspaces(s.prevInsertedRunes)
+				res.scratchedPrevious = true
+			}
+			res.scratched = true
+			return res
+		}
 		base := strings.TrimSpace(s.latestText)
 		if base != "" {
 			polished, err := s.proc.Process(context.Background(), base)
@@ -1556,11 +1638,12 @@ func (s *utteranceSession) finalize() utteranceResult {
 		if text != "" {
 			typeFormattedText(text, s.shiftEnter)
 		}
-		insertedText = text
-		logicalText = insertedText
+		logicalText := text
 		if s.prefixApplied && strings.HasPrefix(logicalText, " ") {
 			logicalText = logicalText[1:]
 		}
+		res.logicalText = logicalText
+		res.insertedText = text
 	} else {
 		display := s.latestText
 		if strings.TrimSpace(s.typedText) != "" || strings.TrimSpace(display) != "" {
@@ -1571,17 +1654,19 @@ func (s *utteranceSession) finalize() utteranceResult {
 				}
 			}
 		}
-		insertedText = display
-		logicalText = insertedText
+		logicalText := display
 		if s.prefixApplied && strings.HasPrefix(logicalText, " ") {
 			logicalText = logicalText[1:]
 		}
+		res.logicalText = logicalText
+		res.insertedText = display
+		res.scratched = s.scratchEventsSeen > 0
+		res.scratchedPrevious = s.scratchedPreviousLive
 	}
-
-	pcmCopy := append([]byte(nil), s.pcmBuf.Bytes()...)
-	writeWavAndManifestAsync(s.datasetDir, pcmCopy, logicalText)
-	res.logicalText = logicalText
-	res.insertedText = insertedText
+	if res.insertedText != "" {
+		pcmCopy := append([]byte(nil), s.pcmBuf.Bytes()...)
+		writeWavAndManifestAsync(s.datasetDir, pcmCopy, res.logicalText)
+	}
 	return res
 }
 
